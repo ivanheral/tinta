@@ -46,10 +46,10 @@ fn fz_bounds(q: &Quad) -> (f32, f32, f32, f32) {
     let xs = [q.ul.x, q.ur.x, q.ll.x, q.lr.x];
     let ys = [q.ul.y, q.ur.y, q.ll.y, q.lr.y];
     (
-        xs.iter().cloned().fold(f32::MAX, f32::min),
-        ys.iter().cloned().fold(f32::MAX, f32::min),
-        xs.iter().cloned().fold(f32::MIN, f32::max),
-        ys.iter().cloned().fold(f32::MIN, f32::max),
+        xs.iter().copied().fold(f32::MAX, f32::min),
+        ys.iter().copied().fold(f32::MAX, f32::min),
+        xs.iter().copied().fold(f32::MIN, f32::max),
+        ys.iter().copied().fold(f32::MIN, f32::max),
     )
 }
 
@@ -76,7 +76,7 @@ impl PdfDoc {
     /// Open a PDF file from disk.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let doc = Document::open(&path)
+        let doc = Document::open(path.as_path())
             .with_context(|| format!("failed to load PDF: {}", path.display()))?;
         Ok(Self { doc, source: path })
     }
@@ -86,7 +86,10 @@ impl PdfDoc {
     }
 
     pub fn page_count(&self) -> usize {
-        self.doc.page_count().map(|n| n.max(0) as usize).unwrap_or(0)
+        self.doc
+            .page_count()
+            .map(|n| n.max(0) as usize)
+            .unwrap_or(0)
     }
 
     /// Load a page by index (0-based). Errors when out of range.
@@ -126,10 +129,7 @@ impl PdfDoc {
             .with_context(|| format!("failed to render page {}", index + 1))?;
         let (w, h) = (pm.width(), pm.height());
         if w == 0 || h == 0 {
-            bail!(
-                "renderer produced an empty bitmap for page {}",
-                index + 1
-            );
+            bail!("renderer produced an empty bitmap for page {}", index + 1);
         }
         Ok((pm.samples().to_vec(), w, h))
     }
@@ -137,12 +137,7 @@ impl PdfDoc {
     /// Document outline (bookmarks), flattened depth-first.
     pub fn outline(&self) -> Vec<OutlineItem> {
         // Depth and breadth guards: malformed PDFs must not hang the UI.
-        fn walk(
-            items: &[Outline],
-            depth: usize,
-            budget: &mut usize,
-            out: &mut Vec<OutlineNode>,
-        ) {
+        fn walk(items: &[Outline], depth: usize, budget: &mut usize, out: &mut Vec<OutlineNode>) {
             if depth > 32 {
                 return;
             }
@@ -187,7 +182,8 @@ impl PdfDoc {
             return Ok(Vec::new());
         }
         let page = self.page(index)?;
-        let h = page.bounds()?.y1;
+        let b = page.bounds()?;
+        let h = b.y1 - b.y0;
         let pat: Vec<char> = query.chars().map(fold).collect();
         let tp = page.to_text_page(TextPageFlags::empty())?;
         let st = tp.structured();
@@ -242,7 +238,8 @@ impl PdfDoc {
     /// Text of all characters whose bounds intersect `rect` (selection).
     pub fn text_in_rect(&self, index: usize, rect: PdfQuad) -> Result<String> {
         let page = self.page(index)?;
-        let h = page.bounds()?.y1;
+        let b = page.bounds()?;
+        let h = b.y1 - b.y0;
         let tp = page.to_text_page(TextPageFlags::empty())?;
         let st = tp.structured();
         let mut out = String::new();
@@ -255,8 +252,7 @@ impl PdfDoc {
                     let (x0, y0, x1, y1) = fz_bounds(&c.quad);
                     let top = h - y0;
                     let bottom = h - y1;
-                    if x0 < rect.right && x1 > rect.left && bottom < rect.top && top > rect.bottom
-                    {
+                    if x0 < rect.right && x1 > rect.left && bottom < rect.top && top > rect.bottom {
                         out.push(c.ch);
                     }
                 }
