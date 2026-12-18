@@ -50,7 +50,7 @@ impl AppState {
 
 /// Default state file path following OS conventions.
 pub fn default_state_path() -> Option<PathBuf> {
-    ProjectDirs::from("", "", "folio").map(|dirs| dirs.config_dir().join("state.json"))
+    ProjectDirs::from("", "", "tinta").map(|dirs| dirs.config_dir().join("state.json"))
 }
 
 pub fn load_from(path: &Path) -> Result<AppState> {
@@ -91,7 +91,7 @@ mod tests {
 
     #[test]
     fn roundtrip_json() {
-        let dir = std::env::temp_dir().join("folio-config-test");
+        let dir = std::env::temp_dir().join("tinta-config-test");
         let path = dir.join("state.json");
         let mut state = AppState {
             last_file: Some("/tmp/a.pdf".into()),
@@ -108,7 +108,7 @@ mod tests {
 
     #[test]
     fn missing_file_is_default_state() {
-        let state = load_from(Path::new("/nonexistent/folio/state.json")).unwrap();
+        let state = load_from(Path::new("/nonexistent/tinta/state.json")).unwrap();
         assert_eq!(state, AppState::default());
     }
 }

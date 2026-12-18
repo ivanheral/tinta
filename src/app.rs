@@ -59,7 +59,7 @@ struct Drag {
     start: (f32, f32), // PDF points
 }
 
-pub struct FolioApp {
+pub struct TintaApp {
     doc: Option<PdfDoc>,
     /// Page sizes in PDF points, cached at open (layout math input).
     page_sizes: Vec<(f64, f64)>,
@@ -118,7 +118,7 @@ pub struct CliOpts {
     pub theme: Option<Theme>,
 }
 
-impl FolioApp {
+impl TintaApp {
     /// Build the app, optionally opening a PDF passed on the CLI.
     /// Falls back to the persistent "last file" when no argument is given.
     pub fn bootstrap(opts: CliOpts) -> anyhow::Result<Self> {
@@ -172,7 +172,7 @@ impl FolioApp {
             app.open(&path);
         } else {
             app.error =
-                Some("No PDF opened. Usage: folio [file.pdf] [--page N] [--zoom N] [--theme light|dark|sepia]".into());
+                Some("No PDF opened. Usage: tinta [file.pdf] [--page N] [--zoom N] [--theme light|dark|sepia]".into());
         }
         if let Some(z) = opts.zoom {
             app.zoom = Zoom::Percent(z);
@@ -797,7 +797,7 @@ fn apply_zoom(zoom: Zoom, delta: f64) -> Zoom {
     Zoom::Percent((next * 10.0).round() / 10.0)
 }
 
-impl eframe::App for FolioApp {
+impl eframe::App for TintaApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.clock += 1;
         if self.applied_theme != Some(self.theme) {
@@ -812,7 +812,7 @@ impl eframe::App for FolioApp {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| doc.source().display().to_string());
             let title = format!(
-                "folio — {name} ({}/{})",
+                "tinta — {name} ({}/{})",
                 self.page_index + 1,
                 self.page_sizes.len()
             );
@@ -945,7 +945,7 @@ impl eframe::App for FolioApp {
             if self.doc.is_none() {
                 ui.vertical_centered(|ui| {
                     ui.add_space(ui.available_height() * 0.32);
-                    ui.heading("folio");
+                    ui.heading("tinta");
                     ui.add_space(10.0);
                     if let Some(err) = self.error.clone() {
                         ui.colored_label(ui::error_color(), err);

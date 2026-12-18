@@ -14,11 +14,11 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            artifact: folio-win-x64.zip
+            artifact: tinta-win-x64.zip
           - os: ubuntu-latest
-            artifact: folio-linux-x64.tar.gz
+            artifact: tinta-linux-x64.tar.gz
           - os: macos-latest
-            artifact: folio-macos-univ.zip
+            artifact: tinta-macos-univ.zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -31,21 +31,21 @@ jobs:
         shell: bash
         run: |
           mkdir dist
-          cp target/release/folio.exe dist/
+          cp target/release/tinta.exe dist/
           cp LICENSE README.md dist/
           cd dist && 7z a ../${{ matrix.artifact }} *
       - name: Package (Linux)
         if: matrix.os == 'ubuntu-latest'
         run: |
           mkdir dist
-          cp target/release/folio dist/
+          cp target/release/tinta dist/
           cp LICENSE README.md dist/
           tar -czf ${{ matrix.artifact }} -C dist .
       - name: Package (macOS)
         if: matrix.os == 'macos-latest'
         run: |
-          mkdir -p dist/Folio.app/Contents/MacOS
-          cp target/release/folio dist/Folio.app/Contents/MacOS/
+          mkdir -p dist/Tinta.app/Contents/MacOS
+          cp target/release/tinta dist/Tinta.app/Contents/MacOS/
           cp LICENSE README.md dist/
           zip -r ${{ matrix.artifact }} dist
       - name: Upload artifact
@@ -66,5 +66,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "${{ github.ref_name }}" dist/*/* \
-            --title "Folio ${{ github.ref_name }}" \
+            --title "Tinta ${{ github.ref_name }}" \
             --generate-notes

@@ -2,6 +2,7 @@
 
 ## 0.2.0
 
+- Renamed: folio → **tinta** (repo, crate, binary, app name).
 - Engine migrated from PDFium to MuPDF: single statically linked binary,
   no bundled native library, no fetch script.
 - Relicensed MIT → AGPL-3.0-or-later to match MuPDF's license.

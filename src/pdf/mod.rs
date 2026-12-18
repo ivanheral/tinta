@@ -1,6 +1,6 @@
 //! PDF engine wrapper around MuPDF (via the `mupdf` crate).
 //!
-//! MuPDF is AGPL-3.0 licensed; folio carries `AGPL-3.0-or-later` to match.
+//! MuPDF is AGPL-3.0 licensed; tinta carries `AGPL-3.0-or-later` to match.
 //! The engine works in device space (origin top-left, y down); this module
 //! normalizes every geometry it hands to the app to PDF points with origin
 //! bottom-left and y up, so the UI layer never sees engine coordinates.
@@ -66,6 +66,20 @@ fn find_sub(chars: &[char], pat: &[char], from: usize) -> Option<usize> {
     (from..=chars.len() - pat.len()).find(|&i| chars[i..i + pat.len()] == *pat)
 }
 
+/// `Document::open` is generic over `AsRef<FilePath>`, and the mupdf crate only
+/// implements `AsRef<FilePath> for Path` on unix/wasi. On Windows `FilePath` is
+/// a UTF-8 `str` (implemented for `str`/`String`), so convert the path there.
+#[cfg(windows)]
+fn open_document(path: &Path) -> Result<Document> {
+    let s = path.to_str().context("PDF path is not valid UTF-8 (required by MuPDF on Windows)")?;
+    Ok(Document::open(s)?)
+}
+
+#[cfg(not(windows))]
+fn open_document(path: &Path) -> Result<Document> {
+    Ok(Document::open(path)?)
+}
+
 /// A loaded PDF document.
 pub struct PdfDoc {
     doc: Document,
@@ -76,7 +90,7 @@ impl PdfDoc {
     /// Open a PDF file from disk.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let doc = Document::open(path.as_path())
+        let doc = open_document(&path)
             .with_context(|| format!("failed to load PDF: {}", path.display()))?;
         Ok(Self { doc, source: path })
     }

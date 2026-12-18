@@ -1,4 +1,4 @@
-//! Folio — minimalist, lightweight, cross-platform PDF reader.
+//! Tinta — minimalist, lightweight, cross-platform PDF reader.
 
 pub mod app;
 pub mod config;

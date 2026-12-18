@@ -1,4 +1,4 @@
-# Folio
+# Tinta
 
 Minimalist, lightweight, cross-platform PDF reader. **Open the file, read, close.**
 
@@ -36,10 +36,10 @@ the result is a single self-contained binary.
 ## Usage
 
 ```
-folio [file.pdf] [--page N] [--zoom N] [--theme light|dark|sepia]
+tinta [file.pdf] [--page N] [--zoom N] [--theme light|dark|sepia]
 ```
 
-Without a file, folio reopens the last one (or shows the welcome screen with
+Without a file, tinta reopens the last one (or shows the welcome screen with
 the recent-files list).
 
 ## Keyboard

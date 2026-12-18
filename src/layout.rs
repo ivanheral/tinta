@@ -1,6 +1,6 @@
 //! Pure layout math: where each page sits in the scrollable content area.
 //!
-//! Deliberately free of egui and PDFium types so it can be unit-tested
+//! Deliberately free of egui and MuPDF types so it can be unit-tested
 //! without a PDF library. All values are in *logical* pixels
 //! (physical pixels / pixels_per_point).
 

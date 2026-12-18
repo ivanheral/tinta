@@ -1,23 +1,23 @@
 use anyhow::{bail, Context};
 use std::path::PathBuf;
 
-use folio::app::{CliOpts, FolioApp};
-use folio::theme::Theme;
+use tinta::app::{CliOpts, TintaApp};
+use tinta::theme::Theme;
 
 fn main() -> anyhow::Result<()> {
-    // CLI: folio [file.pdf] [--page N] [--zoom N] [--theme light|dark|sepia]
+    // CLI: tinta [file.pdf] [--page N] [--zoom N] [--theme light|dark|sepia]
     let mut opts = CliOpts::default();
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         let text = arg.to_string_lossy().into_owned();
         match text.as_str() {
             "-V" | "--version" => {
-                println!("folio {}", env!("CARGO_PKG_VERSION"));
+                println!("tinta {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: folio [file.pdf] [--page N] [--zoom N] [--theme light|dark|sepia]"
+                    "usage: tinta [file.pdf] [--page N] [--zoom N] [--theme light|dark|sepia]"
                 );
                 return Ok(());
             }
@@ -46,7 +46,7 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    let app = FolioApp::bootstrap(opts).context("failed to initialize Folio")?;
+    let app = TintaApp::bootstrap(opts).context("failed to initialize Tinta")?;
 
     let mut viewport = egui::ViewportBuilder::default();
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../icon.png")) {
@@ -57,7 +57,7 @@ fn main() -> anyhow::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "Folio",
+        "Tinta",
         options,
         Box::new(
             move |_cc| -> Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>> {
