@@ -2,6 +2,7 @@
 //! Stored as plain JSON in the OS-standard config directory
 //! (AppData on Windows, XDG on Linux, Application Support on macOS).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -13,6 +14,13 @@ use crate::theme::Theme;
 
 const MAX_RECENT: usize = 20;
 
+/// Per-document viewing memory (page + zoom), keyed by file path.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct FileMem {
+    pub page: usize,
+    pub zoom_percent: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct AppState {
     pub last_file: Option<String>,
@@ -23,6 +31,12 @@ pub struct AppState {
     pub theme: Theme,
     #[serde(default)]
     pub view_mode: ViewMode,
+    /// Night filter overlay on rendered pages.
+    #[serde(default)]
+    pub night: bool,
+    /// Per-file page/zoom memory.
+    #[serde(default)]
+    pub per_file: HashMap<String, FileMem>,
 }
 
 impl AppState {

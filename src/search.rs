@@ -32,6 +32,8 @@ pub struct SearchState {
     pub current: usize,
     /// Scan finished (all pages visited).
     pub finished: bool,
+    /// Whole-word matching toggle.
+    pub whole_word: bool,
 }
 
 impl Default for SearchState {
@@ -45,6 +47,7 @@ impl Default for SearchState {
             hits: Vec::new(),
             current: NO_HIT,
             finished: false,
+            whole_word: false,
         }
     }
 }

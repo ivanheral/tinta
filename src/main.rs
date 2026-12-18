@@ -1,12 +1,50 @@
-use anyhow::Context;
-use std::ffi::OsString;
+use anyhow::{bail, Context};
+use std::path::PathBuf;
+
+use folio::app::{CliOpts, FolioApp};
+use folio::theme::Theme;
 
 fn main() -> anyhow::Result<()> {
-    // CLI: `folio [file.pdf]`
-    let path: Option<OsString> = std::env::args_os().nth(1);
+    // CLI: folio [file.pdf] [--page N] [--zoom N] [--theme light|dark|sepia]
+    let mut opts = CliOpts::default();
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        let text = arg.to_string_lossy().into_owned();
+        match text.as_str() {
+            "-V" | "--version" => {
+                println!("folio {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "-h" | "--help" => {
+                println!("usage: folio [file.pdf] [--page N] [--zoom N] [--theme light|dark|sepia]");
+                return Ok(());
+            }
+            "--page" => {
+                opts.page = args
+                    .next()
+                    .and_then(|a| a.into_string().ok())
+                    .and_then(|s| s.parse().ok())
+            }
+            "--zoom" => {
+                opts.zoom = args
+                    .next()
+                    .and_then(|a| a.into_string().ok())
+                    .and_then(|s| s.parse().ok())
+            }
+            "--theme" => opts.theme = args.next().and_then(|a| parse_theme(&a.to_string_lossy())),
+            s if s.starts_with("--page=") => opts.page = s[7..].parse().ok(),
+            s if s.starts_with("--zoom=") => opts.zoom = s[7..].parse().ok(),
+            s if s.starts_with("--theme=") => opts.theme = parse_theme(&s[8..]),
+            s if s.starts_with('-') => bail!("unknown option: {s}"),
+            _ => {
+                if opts.path.is_none() {
+                    opts.path = Some(PathBuf::from(arg));
+                }
+            }
+        }
+    }
 
-    let app = folio::app::FolioApp::bootstrap(path.as_deref())
-        .context("failed to initialize Folio")?;
+    let app = FolioApp::bootstrap(opts).context("failed to initialize Folio")?;
 
     let options = eframe::NativeOptions::default();
     eframe::run_native(
@@ -19,4 +57,13 @@ fn main() -> anyhow::Result<()> {
         ),
     )
     .context("failed to run native app")
+}
+
+fn parse_theme(s: &str) -> Option<Theme> {
+    match s {
+        "light" => Some(Theme::Light),
+        "dark" => Some(Theme::Dark),
+        "sepia" => Some(Theme::Sepia),
+        _ => None,
+    }
 }

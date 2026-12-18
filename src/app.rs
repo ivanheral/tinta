@@ -8,6 +8,7 @@
 //! the `Context`) and `ui()` (painting, gets a root `&mut Ui`).
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use eframe::egui;
@@ -33,6 +34,11 @@ const MAX_TEX_W: u32 = 2560;
 const SCAN_PER_FRAME: usize = 6;
 /// Scroll distance of j/k in continuous mode.
 const LINE_SCROLL: f32 = 32.0;
+/// Zoom limits (percent).
+const ZOOM_MIN: f64 = 25.0;
+const ZOOM_MAX: f64 = 800.0;
+/// Viewport fraction kept above a jumped-to page/hit.
+const GOTO_CENTER_FRACTION: f32 = 0.35;
 
 struct CachedPage {
     texture: egui::TextureHandle,
@@ -95,14 +101,73 @@ pub struct FolioApp {
     hint: Option<String>,
     hint_until: u64,
 
+    /// Status-bar "go to page" input.
+    jump: String,
+    fullscreen: bool,
+    last_title: Option<String>,
+
     state: AppState,
     state_path: Option<PathBuf>,
+}
+
+/// Parsed command-line options.
+#[derive(Default)]
+pub struct CliOpts {
+    pub path: Option<PathBuf>,
+    pub page: Option<usize>,
+    pub zoom: Option<f64>,
+    pub theme: Option<Theme>,
+}
+
+impl CliOpts {
+    /// Parse `folio [file.pdf] [--page N] [--zoom N] [--theme NAME]`.
+    ///
+    /// Unknown flags are ignored; the first non-flag argument is the file.
+    pub fn parse() -> Self {
+        let mut opts = CliOpts::default();
+        let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+        let mut i = 0;
+        while i < args.len() {
+            let arg = args[i].to_string_lossy().into_owned();
+            match arg.as_str() {
+                "--page" if i + 1 < args.len() => {
+                    i += 1;
+                    opts.page = args[i].to_string_lossy().parse().ok();
+                }
+                "--zoom" if i + 1 < args.len() => {
+                    i += 1;
+                    opts.zoom = args[i].to_string_lossy().parse().ok();
+                }
+                "--theme" if i + 1 < args.len() => {
+                    i += 1;
+                    opts.theme = parse_theme(&args[i].to_string_lossy());
+                }
+                other if other.starts_with("--") => {}
+                _ => {
+                    if opts.path.is_none() {
+                        opts.path = Some(PathBuf::from(arg));
+                    }
+                }
+            }
+            i += 1;
+        }
+        opts
+    }
+}
+
+fn parse_theme(s: &str) -> Option<Theme> {
+    match s.to_ascii_lowercase().as_str() {
+        "light" => Some(Theme::Light),
+        "dark" => Some(Theme::Dark),
+        "sepia" => Some(Theme::Sepia),
+        _ => None,
+    }
 }
 
 impl FolioApp {
     /// Build the app, optionally opening a PDF passed on the CLI.
     /// Falls back to the persistent "last file" when no argument is given.
-    pub fn bootstrap(cli_path: Option<&std::ffi::OsStr>) -> anyhow::Result<Self> {
+    pub fn bootstrap(opts: CliOpts) -> anyhow::Result<Self> {
         let state_path = config::default_state_path();
         let state = match &state_path {
             Some(p) => config::load_from(p)?,
@@ -137,18 +202,32 @@ impl FolioApp {
             g_clock: u64::MAX,
             hint: None,
             hint_until: 0,
+            jump: String::new(),
+            fullscreen: false,
+            last_title: None,
             state,
             state_path,
         };
 
-        let target = cli_path
-            .map(PathBuf::from)
+        let target = opts
+            .path
+            .clone()
             .or_else(|| app.state.last_file.as_deref().map(PathBuf::from));
 
         if let Some(path) = target {
             app.open(&path);
         } else {
-            app.error = Some("No PDF opened. Usage: folio <file.pdf>".into());
+            app.error =
+                Some("No PDF opened. Usage: folio [file.pdf] [--page N] [--zoom N] [--theme light|dark|sepia]".into());
+        }
+        if let Some(z) = opts.zoom {
+            app.zoom = Zoom::Percent(z);
+        }
+        if let Some(t) = opts.theme {
+            app.theme = t;
+        }
+        if let Some(p) = opts.page {
+            app.goto_page(p.saturating_sub(1));
         }
         Ok(app)
     }
@@ -158,19 +237,30 @@ impl FolioApp {
             Ok(doc) => {
                 let count = doc.page_count();
                 let mut sizes = Vec::with_capacity(count);
+                let mut fell_back = false;
                 for i in 0..count {
-                    sizes.push(doc.page_size_pt(i).unwrap_or((612.0, 792.0)));
+                    match doc.page_size_pt(i) {
+                        Ok(s) => sizes.push(s),
+                        Err(_) => {
+                            sizes.push((612.0, 792.0));
+                            fell_back = true;
+                        }
+                    }
                 }
                 let outline = doc.outline();
+                let key = doc.source().display().to_string();
+                let mem = self.state.per_file.get(&key).cloned();
                 self.doc = Some(doc);
                 self.page_sizes = sizes;
                 self.outline = outline;
 
-                let restored = self.state.last_page.min(self.page_sizes.len().saturating_sub(1));
+                let base_page = mem.as_ref().map(|m| m.page).unwrap_or(self.state.last_page);
+                let restored = base_page.min(self.page_sizes.len().saturating_sub(1));
                 self.page_index = layout::spread_start(self.mode, restored);
                 self.pending_goto = Some((self.page_index, None));
                 self.scroll_y = 0.0;
-                if let Some(z) = self.state.zoom_percent {
+                let z = mem.and_then(|m| m.zoom_percent).or(self.state.zoom_percent);
+                if let Some(z) = z {
                     self.zoom = Zoom::Percent(z);
                 }
                 self.cache.clear();
@@ -178,6 +268,9 @@ impl FolioApp {
                 self.search.close();
                 self.state.push_recent(&path.display().to_string());
                 self.error = None;
+                if fell_back {
+                    self.set_hint("Some page sizes unavailable — using US Letter".into());
+                }
                 self.persist();
             }
             Err(err) => {
@@ -197,12 +290,20 @@ impl FolioApp {
 
     fn persist(&mut self) {
         if let (Some(path), Some(doc)) = (&self.state_path, &self.doc) {
-            self.state.last_file = Some(doc.source().display().to_string());
+            let key = doc.source().display().to_string();
+            self.state.last_file = Some(key.clone());
             self.state.last_page = self.page_index;
             self.state.zoom_percent = match self.zoom {
                 Zoom::Percent(p) => Some(p),
                 Zoom::FitWidth => None,
             };
+            self.state.per_file.insert(
+                key,
+                config::FileMem {
+                    page: self.page_index,
+                    zoom_percent: self.state.zoom_percent,
+                },
+            );
             self.state.theme = self.theme;
             self.state.view_mode = self.mode;
             let _ = config::save_to(path, &self.state);
@@ -229,6 +330,19 @@ impl FolioApp {
         }
         let next = (self.page_index as isize + delta).clamp(0, count - 1) as usize;
         self.goto_page(next);
+    }
+
+    /// Scroll by `dy` logical px (continuous mode only), clamped to content.
+    fn scroll_by(&mut self, dy: f32) {
+        if self.mode != ViewMode::Continuous {
+            return;
+        }
+        let max = self
+            .layout
+            .as_ref()
+            .map(|l| (l.total_h - self.viewport_h).max(0.0))
+            .unwrap_or(0.0);
+        self.scroll_y = (self.scroll_y + dy).clamp(0.0, max);
     }
 
     fn goto_page(&mut self, index: usize) {
@@ -356,6 +470,14 @@ impl FolioApp {
         let pos = interact.or(self.last_interact);
         let pressed = press_origin.is_some();
 
+        // Middle-button drag pans the view.
+        if ctx.input(|i| i.pointer.button_down(egui::PointerButton::Middle)) {
+            let dy = ctx.input(|i| i.pointer.delta().y);
+            if dy != 0.0 {
+                self.scroll_by(-dy);
+            }
+        }
+
         if pressed && !self.was_pressed {
             // Press edge: start a selection drag inside the content area.
             if let (Some(p), Some(rect)) = (pos, self.content_rect) {
@@ -416,7 +538,7 @@ impl FolioApp {
         let mut scanned = 0;
         while self.search.scan_page < n && scanned < SCAN_PER_FRAME {
             let page = self.search.scan_page;
-            if let Ok(quads) = doc.search_page(page, &query) {
+            if let Ok(quads) = doc.search_page(page, &query, self.search.whole_word) {
                 for q in quads {
                     self.search.hits.push(Hit { page, quad: q });
                 }
@@ -469,8 +591,7 @@ impl FolioApp {
             cycle_theme: bool,
             toggle_outline: bool,
             open_search: bool,
-            search_next: bool,
-            search_prev: bool,
+            search_delta: isize,
             open_file: bool,
             copy: bool,
             escape: bool,
@@ -517,6 +638,13 @@ impl FolioApp {
                 return;
             }
 
+            if i.key_pressed(egui::Key::Q) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            if i.key_pressed(egui::Key::F11) {
+                self.fullscreen = !self.fullscreen;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+            }
             if i.key_pressed(egui::Key::J) || i.key_pressed(egui::Key::ArrowDown) {
                 actions.scroll += LINE_SCROLL;
                 actions.page_delta += 1;
@@ -534,11 +662,11 @@ impl FolioApp {
                 actions.scroll -= viewport_step;
                 actions.page_delta -= 2;
             }
-            if !shift && i.key_pressed(egui::Key::D) {
-                actions.scroll += (self.viewport_h * 0.5).max(40.0);
+            if i.key_pressed(egui::Key::Home) {
+                actions.goto_first = true;
             }
-            if !shift && i.key_pressed(egui::Key::U) {
-                actions.scroll -= (self.viewport_h * 0.5).max(40.0);
+            if i.key_pressed(egui::Key::End) {
+                actions.goto_last = true;
             }
             if i.key_pressed(egui::Key::G) {
                 if shift {
@@ -550,43 +678,35 @@ impl FolioApp {
                     self.g_clock = self.clock;
                 }
             }
-            if i.key_pressed(egui::Key::Home) {
-                actions.goto_first = true;
+            if i.key_pressed(egui::Key::N) {
+                actions.search_delta = if shift { -1 } else { 1 };
             }
-            if i.key_pressed(egui::Key::End) {
-                actions.goto_last = true;
-            }
-            if !shift && i.key_pressed(egui::Key::H) {
-                actions.page_delta -= 1;
-            }
-            if !shift && i.key_pressed(egui::Key::L) {
-                actions.page_delta += 1;
-            }
-            if !shift && i.key_pressed(egui::Key::Slash) {
-                actions.open_search = true;
-            }
-            if !shift && i.key_pressed(egui::Key::N) {
-                actions.search_next = true;
-            }
-            if shift && i.key_pressed(egui::Key::N) {
-                actions.search_prev = true;
-            }
-            if !shift && i.key_pressed(egui::Key::T) {
-                actions.cycle_theme = true;
-            }
-            if !shift && i.key_pressed(egui::Key::B) {
-                actions.toggle_outline = true;
+            if !shift {
+                if i.key_pressed(egui::Key::H) {
+                    actions.page_delta -= 1;
+                }
+                if i.key_pressed(egui::Key::L) {
+                    actions.page_delta += 1;
+                }
+                if i.key_pressed(egui::Key::Slash) {
+                    actions.open_search = true;
+                }
+                if i.key_pressed(egui::Key::T) {
+                    actions.cycle_theme = true;
+                }
+                if i.key_pressed(egui::Key::B) {
+                    actions.toggle_outline = true;
+                }
+                if i.key_pressed(egui::Key::D) {
+                    actions.scroll += (self.viewport_h * 0.5).max(40.0);
+                }
+                if i.key_pressed(egui::Key::U) {
+                    actions.scroll -= (self.viewport_h * 0.5).max(40.0);
+                }
             }
         });
 
-        if actions.scroll != 0.0 && self.mode == ViewMode::Continuous {
-            let max = self
-                .layout
-                .as_ref()
-                .map(|l| (l.total_h - self.viewport_h).max(0.0))
-                .unwrap_or(0.0);
-            self.scroll_y = (self.scroll_y + actions.scroll).clamp(0.0, max);
-        }
+        self.scroll_by(actions.scroll);
         if actions.page_delta != 0 && self.mode == ViewMode::Book {
             self.change_page(actions.page_delta);
         }
@@ -599,12 +719,7 @@ impl FolioApp {
         if actions.zoom_reset {
             self.set_zoom(Zoom::FitWidth);
         } else if actions.zoom_delta != 0.0 {
-            let current = match self.zoom {
-                Zoom::FitWidth => 100.0,
-                Zoom::Percent(p) => p,
-            };
-            let next = (current * (1.0 + actions.zoom_delta)).clamp(25.0, 800.0);
-            self.set_zoom(Zoom::Percent(next));
+            self.set_zoom(apply_zoom(self.zoom, actions.zoom_delta));
         }
         if actions.toggle_mode {
             self.mode = match self.mode {
@@ -625,9 +740,8 @@ impl FolioApp {
             self.search.active = true;
             self.search.want_focus = true;
         }
-        if actions.search_next || actions.search_prev {
-            let delta = if actions.search_next { 1 } else { -1 };
-            if let Some(hit) = self.search.move_current(delta) {
+        if actions.search_delta != 0 {
+            if let Some(hit) = self.search.move_current(actions.search_delta) {
                 self.goto_hit(&hit);
             }
         }
@@ -692,12 +806,65 @@ fn paint_overlay(
     painter.rect_filled(r, round, color);
 }
 
+/// Apply a multiplicative zoom delta (wheel/keys), clamped to [ZOOM_MIN, ZOOM_MAX].
+fn apply_zoom(zoom: Zoom, delta: f64) -> Zoom {
+    let base = match zoom {
+        Zoom::FitWidth => 100.0,
+        Zoom::Percent(p) => p,
+    };
+    // Round to 0.1% so repeated multiplicative steps stay exact (115.0, not
+    // 114.99999999999999) and the status-bar label is stable.
+    let next = (base * (1.0 + delta)).clamp(ZOOM_MIN, ZOOM_MAX);
+    Zoom::Percent((next * 10.0).round() / 10.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_delta_from_fit_width() {
+        let Zoom::Percent(p) = apply_zoom(Zoom::FitWidth, 0.15) else {
+            panic!("expected percent zoom")
+        };
+        assert!((p - 115.0).abs() < 1e-9, "got {p}");
+    }
+
+    #[test]
+    fn zoom_delta_percent() {
+        assert_eq!(apply_zoom(Zoom::Percent(100.0), -0.25), Zoom::Percent(75.0));
+    }
+
+    #[test]
+    fn zoom_clamped() {
+        assert_eq!(apply_zoom(Zoom::Percent(800.0), 1.0), Zoom::Percent(800.0));
+        assert_eq!(apply_zoom(Zoom::Percent(25.0), -1.0), Zoom::Percent(25.0));
+    }
+}
+
 impl eframe::App for FolioApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.clock += 1;
         if self.applied_theme != Some(self.theme) {
             ctx.set_visuals(self.theme.visuals());
             self.applied_theme = Some(self.theme);
+        }
+        // Window title tracks the open document.
+        if let Some(doc) = &self.doc {
+            let name = doc
+                .source()
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| doc.source().display().to_string());
+            let title = format!(
+                "folio — {name} ({}/{})",
+                self.page_index + 1,
+                self.page_sizes.len()
+            );
+            if self.last_title.as_deref() != Some(title.as_str()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+                self.last_title = Some(title);
+            }
         }
         self.handle_input(ctx);
         // Drag & drop: open the first PDF dropped on the window.
@@ -739,6 +906,20 @@ impl eframe::App for FolioApp {
                             self.page_index + 1,
                             self.page_sizes.len()
                         )));
+                        let jump = ui.add(
+                            egui::TextEdit::singleline(&mut self.jump)
+                                .hint_text("goto")
+                                .desired_width(36.0),
+                        );
+                        if jump.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            if let Ok(n) = self.jump.trim().parse::<usize>() {
+                                self.goto_page(n.saturating_sub(1));
+                                self.jump.clear();
+                            }
+                        }
+                        if ui.checkbox(&mut self.state.night, "Night").changed() {
+                            self.persist();
+                        }
                     }
                 });
             });
@@ -768,6 +949,7 @@ impl eframe::App for FolioApp {
                         self.search.start(q);
                     }
                     ui.separator();
+                    ui.checkbox(&mut self.search.whole_word, "Whole word");
                     if self.search.scanning {
                         ui.label(ui::status_text("scanning…"));
                     } else if !self.search.hits.is_empty() {
@@ -822,6 +1004,20 @@ impl eframe::App for FolioApp {
                     }
                     ui.add_space(6.0);
                     ui.label(ui::status_text("or drop a PDF onto the window"));
+                    let recent: Vec<String> = self.state.recent.iter().take(5).cloned().collect();
+                    if !recent.is_empty() {
+                        ui.add_space(10.0);
+                        ui.label(ui::status_text("Recent:"));
+                        for p in &recent {
+                            let name = PathBuf::from(p)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| p.clone());
+                            if ui.button(&name).clicked() {
+                                self.open(&PathBuf::from(p));
+                            }
+                        }
+                    }
                 });
                 return;
             }
@@ -848,7 +1044,7 @@ impl eframe::App for FolioApp {
                     (quad, self.page_sizes.get(idx), lay.boxes.get(idx))
                 {
                     let scale = b.w / w_pt as f32;
-                    y += (h_pt as f32 - q.top) * scale - avail.y * 0.35;
+                    y += (h_pt as f32 - q.top) * scale - avail.y * GOTO_CENTER_FRACTION;
                 }
                 self.scroll_y = y.max(0.0);
                 self.force_scroll = Some(self.scroll_y);
@@ -914,6 +1110,9 @@ impl eframe::App for FolioApp {
                             painter.rect_filled(r, 0.0, self.theme.paper());
                         }
                     }
+                }
+                if self.state.night {
+                    painter.rect_filled(area_rect, 0.0, egui::Color32::from_black_alpha(110));
                 }
                 paint_overlay(&painter, origin, &lay, &self.page_sizes, hl, self.theme.highlight(), 0.0);
                 paint_overlay(&painter, origin, &lay, &self.page_sizes, sel, self.theme.selection(), 1.0);

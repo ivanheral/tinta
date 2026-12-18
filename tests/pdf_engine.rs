@@ -43,7 +43,7 @@ fn extracts_text_from_sample() {
 #[test]
 fn search_finds_case_insensitive() {
     let doc = PdfDoc::open(fixture()).unwrap();
-    let hits = doc.search_page(0, "HELLO").unwrap();
+    let hits = doc.search_page(0, "HELLO", false).unwrap();
     assert_eq!(hits.len(), 1);
     let q = hits[0];
     assert!(q.right > q.left && q.top > q.bottom, "bad hit rect: {q:?}");
@@ -52,7 +52,17 @@ fn search_finds_case_insensitive() {
 #[test]
 fn search_miss_returns_empty() {
     let doc = PdfDoc::open(fixture()).unwrap();
-    assert!(doc.search_page(0, "zzz-nope").unwrap().is_empty());
+    assert!(doc.search_page(0, "zzz-nope", false).unwrap().is_empty());
+}
+
+#[test]
+fn search_whole_word_respects_boundaries() {
+    let doc = PdfDoc::open(fixture()).unwrap();
+    // "Hello" is a whole word in "Hello minimal reader."
+    assert_eq!(doc.search_page(0, "Hello", true).unwrap().len(), 1);
+    // "Hell" is only a substring — whole-word mode must exclude it.
+    assert!(doc.search_page(0, "Hell", true).unwrap().is_empty());
+    assert_eq!(doc.search_page(0, "Hell", false).unwrap().len(), 1);
 }
 
 #[test]

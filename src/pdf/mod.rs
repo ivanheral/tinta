@@ -5,11 +5,61 @@
 //! we look for a bundled/prebuilt library first and fall back to a system one.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use anyhow::{bail, Context as _, Result};
 use pdfium_render::prelude::*;
 
 use crate::outline::{flatten, OutlineItem, OutlineNode};
+
+/// Process-wide PDFium anchor.
+///
+/// `Pdfium` contains raw pointers (`!Sync`), but the crate's `thread_safe`
+/// feature marshals every library call through a lock, and we only ever share
+/// `&Pdfium` — so a `Sync` wrapper is sound here. Keeping one handle alive
+/// for the whole process also guarantees the library outlives every
+/// `PdfDocument` (its `Drop` detaches only when the last handle goes away).
+struct SyncPdfium(Pdfium);
+unsafe impl Sync for SyncPdfium {}
+
+static PDFIUM: OnceLock<SyncPdfium> = OnceLock::new();
+
+/// Get the process-wide PDFium handle, binding on first use.
+///
+/// Concurrent first-use is safe: losers of the race see
+/// `AlreadyInitialized` and wait for the winner's anchor.
+fn pdfium() -> Result<&'static Pdfium> {
+    loop {
+        if let Some(s) = PDFIUM.get() {
+            return Ok(&s.0);
+        }
+        match bind_pdfium() {
+            Ok(p) => {
+                let _ = PDFIUM.set(SyncPdfium(p));
+                if let Some(s) = PDFIUM.get() {
+                    return Ok(&s.0);
+                }
+            }
+            Err(err) => {
+                let rival_won = err.chain().any(|e| {
+                    matches!(
+                        e.downcast_ref::<PdfiumError>(),
+                        Some(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized)
+                    )
+                });
+                if rival_won {
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
+/// Cap on search hits collected per page.
+const MAX_HITS: usize = 5000;
 
 /// Axis-aligned rectangle in PDF points (page coordinate space: origin
 /// bottom-left, y up). Plain data at the engine/UI boundary.
@@ -44,15 +94,11 @@ impl PdfQuad {
 }
 
 /// A loaded PDF document.
+///
+/// The PDFium library lifetime is anchored process-wide (`pdfium()`), so the
+/// document never outlives the library that created it.
 pub struct PdfDoc {
-    // NOTE: field order matters — `doc` must be dropped (closing the document
-    // handle) BEFORE `pdfium`, whose `Drop` detaches/destroys the whole
-    // library (thread_safe feature refcount). Reversing this crashes on exit.
     doc: PdfDocument<'static>,
-    /// Keeps the PDFium runtime attached while the document is alive.
-    /// Never read directly.
-    #[allow(dead_code)]
-    pdfium: Pdfium,
     source: PathBuf,
 }
 
@@ -70,7 +116,7 @@ impl PdfDoc {
     /// Open a PDF file from disk.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let pdfium = bind_pdfium()?;
+        let pdfium = pdfium()?;
         // The lifetime of the document is tied to the `&pdfium` borrow; erase
         // it (see `erase_lifetime`) so the borrow ends before we move `pdfium`.
         let doc = erase_lifetime(
@@ -78,11 +124,7 @@ impl PdfDoc {
                 .load_pdf_from_file(&path, None)
                 .with_context(|| format!("failed to load PDF: {}", path.display()))?,
         );
-        Ok(Self {
-            pdfium,
-            doc,
-            source: path,
-        })
+        Ok(Self { doc, source: path })
     }
 
     pub fn source(&self) -> &Path {
@@ -175,14 +217,16 @@ impl PdfDoc {
     }
 
     /// Case-insensitive search on one page. Returns the bounding box of
-    /// every matched span, in PDF points. Capped at 5000 hits per page.
-    pub fn search_page(&self, index: usize, query: &str) -> Result<Vec<PdfQuad>> {
+    /// every matched span, in PDF points. Capped at `MAX_HITS` per page.
+    pub fn search_page(&self, index: usize, query: &str, whole_word: bool) -> Result<Vec<PdfQuad>> {
         if query.is_empty() {
             return Ok(Vec::new());
         }
         let page = self.page(index)?;
         let text = page.text()?;
-        let options = PdfSearchOptions::new().match_case(false);
+        let options = PdfSearchOptions::new()
+            .match_case(false)
+            .match_whole_word(whole_word);
         let search = text.search(query, &options)?;
         let mut out = Vec::new();
         while let Some(segment) = search.find_next() {
@@ -190,7 +234,7 @@ impl PdfDoc {
                 let bounds = seg.bounds();
                 out.push(PdfQuad::from_quad_points(bounds.to_quad_points()));
             }
-            if out.len() >= 5000 {
+            if out.len() >= MAX_HITS {
                 break;
             }
         }
