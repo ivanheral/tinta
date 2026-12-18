@@ -5,6 +5,11 @@ use tinta::app::{CliOpts, TintaApp};
 use tinta::theme::Theme;
 
 fn main() -> anyhow::Result<()> {
+    // Arena bench mode (pdf-arena): tinta --arena FICHERO LADO_PX PREFIJO PAGINA...
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("--arena") {
+        std::process::exit(tinta::arena::run(&argv[2..]));
+    }
     // CLI: tinta [file.pdf] [--page N] [--zoom N] [--theme light|dark|sepia]
     let mut opts = CliOpts::default();
     let mut args = std::env::args_os().skip(1);

@@ -1,6 +1,7 @@
 //! Tinta — minimalist, lightweight, cross-platform PDF reader.
 
 pub mod app;
+pub mod arena;
 pub mod config;
 pub mod input;
 pub mod layout;

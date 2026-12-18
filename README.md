@@ -42,6 +42,9 @@ tinta [file.pdf] [--page N] [--zoom N] [--theme light|dark|sepia]
 Without a file, tinta reopens the last one (or shows the welcome screen with
 the recent-files list).
 
+Hidden bench mode for [pdf-arena](https://github.com/devruso-php-caca/pdf-arena):
+`tinta --arena FICHERO LADO_PX PREFIJO PAGINA [PAGINA...]`.
+
 ## Keyboard
 
 | Key | Action |

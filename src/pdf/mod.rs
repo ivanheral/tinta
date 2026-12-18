@@ -135,6 +135,20 @@ impl PdfDoc {
         let b = page.bounds()?;
         let w_pt = (b.x1 - b.x0).max(1.0);
         let scale = target_width_px as f32 / w_pt;
+        self.render_pixmap(&page, scale, index)
+    }
+
+    /// Render a page to RGBA8 pixels at an arbitrary scale (1.0 = page points
+    /// in pixels). Used by the arena adapter, which fits the longest side.
+    pub fn render_rgba_scale(&self, index: usize, scale: f32) -> Result<(Vec<u8>, u32, u32)> {
+        if !scale.is_finite() || scale <= 0.0 {
+            bail!("scale must be positive");
+        }
+        let page = self.page(index)?;
+        self.render_pixmap(&page, scale, index)
+    }
+
+    fn render_pixmap(&self, page: &Page, scale: f32, index: usize) -> Result<(Vec<u8>, u32, u32)> {
         let pm = page
             .to_pixmap(
                 &Matrix::new_scale(scale, scale),
