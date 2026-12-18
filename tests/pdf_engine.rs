@@ -84,3 +84,15 @@ fn outline_empty_for_sample() {
     let doc = PdfDoc::open(fixture()).unwrap();
     assert!(doc.outline().is_empty());
 }
+
+#[test]
+fn outline_parses_titles_and_pages() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/outlined.pdf");
+    let doc = PdfDoc::open(path).unwrap();
+    let items = doc.outline();
+    let titles: Vec<(&str, usize)> = items.iter().map(|i| (i.title.as_str(), i.page)).collect();
+    assert_eq!(
+        titles,
+        vec![("Chapter One", 0), ("Section 1.1", 0), ("Chapter Two", 1)]
+    );
+}
