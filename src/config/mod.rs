@@ -8,6 +8,9 @@ use anyhow::Result;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
+use crate::layout::ViewMode;
+use crate::theme::Theme;
+
 const MAX_RECENT: usize = 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -16,6 +19,10 @@ pub struct AppState {
     pub last_page: usize,
     pub zoom_percent: Option<f64>,
     pub recent: Vec<String>,
+    #[serde(default)]
+    pub theme: Theme,
+    #[serde(default)]
+    pub view_mode: ViewMode,
 }
 
 impl AppState {

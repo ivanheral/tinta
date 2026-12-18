@@ -2,7 +2,7 @@
 //! scripts/fetch-pdfium.sh — the dev layout `third_party/pdfium/` is found
 //! automatically from the crate root).
 
-use folio::pdf::PdfDoc;
+use folio::pdf::{PdfDoc, PdfQuad};
 
 fn fixture() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -30,4 +30,47 @@ fn out_of_range_page_errors() {
     let doc = PdfDoc::open(fixture()).unwrap();
     assert!(doc.page(1).is_err());
     assert!(doc.render_rgba(5, 100).is_err());
+}
+
+#[test]
+fn extracts_text_from_sample() {
+    let doc = PdfDoc::open(fixture()).unwrap();
+    let text = doc.page_text(0).unwrap();
+    assert!(text.contains("Folio test PDF"), "got: {text:?}");
+    assert!(text.contains("Hello minimal reader."), "got: {text:?}");
+}
+
+#[test]
+fn search_finds_case_insensitive() {
+    let doc = PdfDoc::open(fixture()).unwrap();
+    let hits = doc.search_page(0, "HELLO").unwrap();
+    assert_eq!(hits.len(), 1);
+    let q = hits[0];
+    assert!(q.right > q.left && q.top > q.bottom, "bad hit rect: {q:?}");
+}
+
+#[test]
+fn search_miss_returns_empty() {
+    let doc = PdfDoc::open(fixture()).unwrap();
+    assert!(doc.search_page(0, "zzz-nope").unwrap().is_empty());
+}
+
+#[test]
+fn selection_text_extraction() {
+    let doc = PdfDoc::open(fixture()).unwrap();
+    // "Folio test PDF" sits near the top of the page (y ~720 in PDF points).
+    let quad = PdfQuad {
+        left: 0.0,
+        bottom: 690.0,
+        right: 612.0,
+        top: 780.0,
+    };
+    let text = doc.text_in_rect(0, quad).unwrap();
+    assert!(text.to_lowercase().contains("folio"), "got: {text:?}");
+}
+
+#[test]
+fn outline_empty_for_sample() {
+    let doc = PdfDoc::open(fixture()).unwrap();
+    assert!(doc.outline().is_empty());
 }

@@ -9,6 +9,40 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context as _, Result};
 use pdfium_render::prelude::*;
 
+use crate::outline::{flatten, OutlineItem, OutlineNode};
+
+/// Axis-aligned rectangle in PDF points (page coordinate space: origin
+/// bottom-left, y up). Plain data at the engine/UI boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PdfQuad {
+    pub left: f32,
+    pub bottom: f32,
+    pub right: f32,
+    pub top: f32,
+}
+
+impl PdfQuad {
+    fn from_quad_points(q: PdfQuadPoints) -> Self {
+        Self {
+            left: q.left().value,
+            bottom: q.bottom().value,
+            right: q.right().value,
+            top: q.top().value,
+        }
+    }
+
+    /// Normalize so left<=right and bottom<=top.
+    pub fn normalized(mut self) -> Self {
+        if self.left > self.right {
+            std::mem::swap(&mut self.left, &mut self.right);
+        }
+        if self.bottom > self.top {
+            std::mem::swap(&mut self.bottom, &mut self.top);
+        }
+        self
+    }
+}
+
 /// A loaded PDF document.
 pub struct PdfDoc {
     // NOTE: field order matters — `doc` must be dropped (closing the document
@@ -89,6 +123,103 @@ impl PdfDoc {
             bail!("renderer produced an empty bitmap for page {}", index + 1);
         }
         Ok((pixels, w as u32, h as u32))
+    }
+
+    /// Document outline (bookmarks), flattened depth-first.
+    pub fn outline(&self) -> Vec<OutlineItem> {
+        // Depth and breadth guards: malformed PDFs must not hang the UI.
+        fn walk(
+            bm: &PdfBookmark<'_>,
+            depth: usize,
+            budget: &mut usize,
+            out: &mut Vec<OutlineNode>,
+        ) {
+            if depth > 32 || *budget == 0 {
+                return;
+            }
+            *budget -= 1;
+            let title = bm.title().unwrap_or_default();
+            let page = bm
+                .destination()
+                .and_then(|d| d.page_index().ok())
+                .map(|i| i.max(0) as usize)
+                .unwrap_or(0);
+            let mut node = OutlineNode {
+                title,
+                page,
+                children: Vec::new(),
+            };
+            let mut child = bm.first_child();
+            while let Some(c) = child {
+                walk(&c, depth + 1, budget, &mut node.children);
+                child = c.next_sibling();
+            }
+            out.push(node);
+        }
+
+        let mut budget = 5000usize;
+        let mut nodes = Vec::new();
+        if let Some(root) = self.doc.bookmarks().root() {
+            let mut child = root.first_child();
+            while let Some(c) = child {
+                walk(&c, 0, &mut budget, &mut nodes);
+                child = c.next_sibling();
+            }
+        }
+        flatten(&nodes)
+    }
+
+    /// Full text of a page ("" when the page has no text layer).
+    pub fn page_text(&self, index: usize) -> Result<String> {
+        Ok(self.page(index)?.text()?.all())
+    }
+
+    /// Case-insensitive search on one page. Returns the bounding box of
+    /// every matched span, in PDF points. Capped at 5000 hits per page.
+    pub fn search_page(&self, index: usize, query: &str) -> Result<Vec<PdfQuad>> {
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let page = self.page(index)?;
+        let text = page.text()?;
+        let options = PdfSearchOptions::new().match_case(false);
+        let search = text.search(query, &options)?;
+        let mut out = Vec::new();
+        while let Some(segment) = search.find_next() {
+            for seg in segment.iter() {
+                let bounds = seg.bounds();
+                out.push(PdfQuad::from_quad_points(bounds.to_quad_points()));
+            }
+            if out.len() >= 5000 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Text of all characters whose bounds intersect `rect` (selection).
+    ///
+    /// Filters per-character bounds directly: `chars_inside_rect` uses a
+    /// coarse center-point heuristic that drops characters at the edges.
+    pub fn text_in_rect(&self, index: usize, rect: PdfQuad) -> Result<String> {
+        let page = self.page(index)?;
+        let text = page.text()?;
+        let mut out = String::new();
+        for ch in text.chars().iter() {
+            if let Ok(b) = ch.tight_bounds() {
+                let q = b.to_quad_points();
+                let intersects = q.left().value < rect.right
+                    && q.right().value > rect.left
+                    && q.bottom().value < rect.top
+                    && q.top().value > rect.bottom;
+                if intersects {
+                    if let Some(c) = ch.unicode_char() {
+                        out.push(c);
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 }
 

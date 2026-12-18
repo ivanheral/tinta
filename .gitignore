@@ -1,3 +1,13 @@
-# target/
 /target
 third_party/
+
+# Local agent/tooling directories (not part of the project)
+.agents/
+.claude/
+.continue/
+.grok/
+.hermes/
+.kiro/
+.tabnine/
+CLAUDE.md
+skills-lock.json

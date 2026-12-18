@@ -7,6 +7,8 @@ set -euo pipefail
 
 DEST="${1:-third_party/pdfium}"
 REPO="bblanchon/pdfium-binaries"
+# Fallback tag when the GitHub API is unreachable (rate-limited shared runners).
+PINNED_TAG="chromium/8206"
 
 os="$(uname -s)"
 arch="$(uname -m)"
@@ -25,9 +27,30 @@ esac
 [ "$plat" = "mac" ] && a="univ"
 
 asset="pdfium-${plat}-${a}.tgz"
-# Read the whole JSON first: piping to `grep -m1` closes early and kills curl (EPIPE).
-api_json="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest")"
-tag="$(printf '%s' "$api_json" | sed -nE 's/.*"tag_name": *"([^"]+)".*/\1/p' | head -1)"
+
+# Resolve the latest tag; with retries, authenticated when GITHUB_TOKEN is
+# present (CI), falling back to the pinned tag so transient 403s/rate limits
+# on the unauthenticated API don't break the build.
+api_json=""
+for attempt in 1 2 3; do
+  if [ -n "${GITHUB_TOKEN:-}" ]; then
+    api_json="$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
+      "https://api.github.com/repos/$REPO/releases/latest")" && break
+  else
+    api_json="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest")" && break
+  fi
+  sleep $((attempt * 2))
+done
+
+tag=""
+if [ -n "$api_json" ]; then
+  # Read the whole JSON first: piping to `grep -m1` closes early and kills curl (EPIPE).
+  tag="$(printf '%s' "$api_json" | sed -nE 's/.*"tag_name": *"([^"]+)".*/\1/p' | head -1)"
+fi
+if [ -z "$tag" ]; then
+  echo "API unavailable, falling back to pinned tag $PINNED_TAG" >&2
+  tag="$PINNED_TAG"
+fi
 # Tag may contain '/' (e.g. chromium/8206) — URL-encode for the download path
 enc_tag="$(printf '%s' "$tag" | sed 's|/|%2F|g')"
 url="https://github.com/$REPO/releases/download/$enc_tag/$asset"
@@ -37,7 +60,16 @@ echo "Fetching $asset ($tag)..."
 tmp="$(dirname "$DEST")/.folio-fetch-tmp"
 rm -rf "$tmp"; mkdir -p "$tmp"
 trap 'rm -rf "$tmp"' EXIT
-curl -fsSL -o "$tmp/$asset" "$url"
+
+downloaded=0
+for attempt in 1 2 3; do
+  if curl -fsSL --retry 2 -o "$tmp/$asset" "$url"; then
+    downloaded=1
+    break
+  fi
+  sleep $((attempt * 2))
+done
+[ "$downloaded" = "1" ] || { echo "failed to download $url" >&2; exit 1; }
 
 mkdir -p "$DEST"
 # The archive nests the library under bin/ (win) or lib/ (linux/mac)
