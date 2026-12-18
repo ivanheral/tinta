@@ -1,0 +1,60 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: folio-win-x64.zip
+          - os: ubuntu-latest
+            artifact: folio-linux-x64.tar.gz
+          - os: macos-latest
+            artifact: folio-macos-univ.zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch PDFium
+        shell: bash
+        run: bash scripts/fetch-pdfium.sh
+      - name: Build (release)
+        run: cargo build --release
+      - name: Package (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          mkdir dist
+          cp target/release/folio.exe dist/
+          cp third_party/pdfium/pdfium.dll dist/
+          cp LICENSE README.md dist/
+          cd dist && 7z a ../${{ matrix.artifact }} *
+      - name: Package (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          mkdir dist
+          cp target/release/folio dist/
+          cp third_party/pdfium/libpdfium.so dist/
+          cp LICENSE README.md dist/
+          tar -czf ${{ matrix.artifact }} -C dist .
+      - name: Package (macOS)
+        if: matrix.os == 'macos-latest'
+        run: |
+          mkdir -p dist/Folio.app/Contents/MacOS
+          cp target/release/folio dist/Folio.app/Contents/MacOS/
+          cp third_party/pdfium/libpdfium.dylib dist/Folio.app/Contents/MacOS/ || true
+          cp LICENSE README.md dist/
+          zip -r ${{ matrix.artifact }} dist
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}
