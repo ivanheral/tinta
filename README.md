@@ -65,8 +65,7 @@ Full list: `docs/KEYBINDINGS.md`.
 
 - `ci.yml`: build + test + clippy + fmt on Windows, Linux and macOS for every push/PR.
 - `release.yml`: on `v*` tags, builds packaged binaries for the three
-  platforms as workflow artifacts (installers and notarization land in
-  Phase 3).
+  platforms and publishes them as a GitHub Release (auto-generated notes).
 
 ## License
 
