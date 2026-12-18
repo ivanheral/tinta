@@ -71,7 +71,9 @@ fn find_sub(chars: &[char], pat: &[char], from: usize) -> Option<usize> {
 /// a UTF-8 `str` (implemented for `str`/`String`), so convert the path there.
 #[cfg(windows)]
 fn open_document(path: &Path) -> Result<Document> {
-    let s = path.to_str().context("PDF path is not valid UTF-8 (required by MuPDF on Windows)")?;
+    let s = path
+        .to_str()
+        .context("PDF path is not valid UTF-8 (required by MuPDF on Windows)")?;
     Ok(Document::open(s)?)
 }
 
