@@ -44,7 +44,7 @@ fn error(paso: &str, n: usize, msg: &str) {
 
 /// Write an RGBA8 buffer as a binary PPM (P6), dropping the alpha channel.
 fn guardar(prefijo: &str, n: usize, w: u32, h: u32, rgba: &[u8]) -> std::io::Result<()> {
-    let mut f = std::io::BufWriter::new(std::fs::File::create(format!("{prefijo}_p{n}.ppm")))?;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(format!("{prefijo}_p{n}.ppm"))?);
     write!(f, "P6\n{w} {h}\n255\n")?;
     let mut fila = Vec::with_capacity(w as usize * 3);
     for y in 0..h as usize {
@@ -58,7 +58,7 @@ fn guardar(prefijo: &str, n: usize, w: u32, h: u32, rgba: &[u8]) -> std::io::Res
 }
 
 /// Run arena mode; returns the process exit code.
-pub fn run(args: &[String]) -> i3 {
+pub fn run(args: &[String]) -> i32 {
     if args.len() < 4 {
         eprintln!("uso: tinta --arena FICHERO LADO_PX PREFIJO PAGINA [PAGINA...]");
         return 2;

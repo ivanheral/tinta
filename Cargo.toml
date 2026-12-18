@@ -18,6 +18,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rfd = "0.18"
 
+# mupdf-rs#284: the MSVC max_align_t fix exists only on main (commit b6220a0,
+# after the 0.8.0 release). tinta does not use the APIs renamed there (#259).
+# Drop this patch once a release containing the fix is published.
+[patch.crates-io]
+mupdf = { git = "https://github.com/messense/mupdf-rs", rev = "b6220a0ec675f92068ca073fea4dab649151b39a" }
+
 [profile.release]
 lto = true
 codegen-units = 1
