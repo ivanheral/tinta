@@ -73,3 +73,7 @@ Full list: `docs/KEYBINDINGS.md`.
 ## License
 
 AGPL-3.0-or-later — see [LICENSE](LICENSE).
+
+---
+
+*This repository was built locally with Qwen 4 (the app itself contains no AI features).*
