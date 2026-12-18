@@ -23,9 +23,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Fetch PDFium
-        shell: bash
-        run: bash scripts/fetch-pdfium.sh
       - name: Build (release)
         run: cargo build --release
       - name: Package (Windows)
@@ -34,7 +31,6 @@ jobs:
         run: |
           mkdir dist
           cp target/release/folio.exe dist/
-          cp third_party/pdfium/pdfium.dll dist/
           cp LICENSE README.md dist/
           cd dist && 7z a ../${{ matrix.artifact }} *
       - name: Package (Linux)
@@ -42,7 +38,6 @@ jobs:
         run: |
           mkdir dist
           cp target/release/folio dist/
-          cp third_party/pdfium/libpdfium.so dist/
           cp LICENSE README.md dist/
           tar -czf ${{ matrix.artifact }} -C dist .
       - name: Package (macOS)
@@ -50,7 +45,6 @@ jobs:
         run: |
           mkdir -p dist/Folio.app/Contents/MacOS
           cp target/release/folio dist/Folio.app/Contents/MacOS/
-          cp third_party/pdfium/libpdfium.dylib dist/Folio.app/Contents/MacOS/ || true
           cp LICENSE README.md dist/
           zip -r ${{ matrix.artifact }} dist
       - name: Upload artifact

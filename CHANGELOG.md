@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0
+
+- Engine migrated from PDFium to MuPDF: single statically linked binary,
+  no bundled native library, no fetch script.
+- Relicensed MIT → AGPL-3.0-or-later to match MuPDF's license.
+
 ## 0.1.0
 
 ### Phase 1 — MVP reader

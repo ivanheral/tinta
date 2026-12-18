@@ -4,10 +4,10 @@ Minimalist, lightweight, cross-platform PDF reader. **Open the file, read, close
 
 No telemetry. No accounts. No AI. No cluttered menus. No perceptible load times.
 
-- **Engine:** [PDFium](https://pdfium.googlesource.com/pdfium/) (BSD-3-Clause, the Chromium PDF engine) via [`pdfium-render`](https://crates.io/crates/pdfium-render)
+- **Engine:** [MuPDF](https://mupdf.com/) (AGPL-3.0) via the [`mupdf`](https://crates.io/crates/mupdf) crate (statically linked)
 - **UI:** [egui/eframe](https://github.com/emilk/egui) (native, GPU-accelerated, HiDPI-aware)
 - **Platforms:** Windows x64 · Linux x64/ARM64 (X11 + Wayland) · macOS (Apple Silicon + x64)
-- **License:** MIT
+- **License:** AGPL-3.0-or-later (MuPDF's license)
 
 ## Features
 
@@ -22,18 +22,16 @@ No telemetry. No accounts. No AI. No cluttered menus. No perceptible load times.
 
 ## Build from source
 
-Requires a stable Rust toolchain (1.85+).
+Requires a stable Rust toolchain (1.85+) and `libclang` (MuPDF's bindings
+are generated with bindgen; on Windows install LLVM, or set `LIBCLANG_PATH`
+to a directory containing `libclang.dll`).
 
 ```sh
-# 1. Fetch a prebuilt PDFium library into third_party/pdfium/ (one-time)
-bash scripts/fetch-pdfium.sh
-
-# 2. Run
 cargo run --release -- path/to/file.pdf
 ```
 
-The app locates PDFium next to the executable, in `third_party/pdfium/`,
-or via the `FOLIO_PDFIUM` environment variable.
+MuPDF compiles from source on the first build (slow once, cached after);
+the result is a single self-contained binary.
 
 ## Usage
 
@@ -72,4 +70,4 @@ Full list: `docs/KEYBINDINGS.md`.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+AGPL-3.0-or-later — see [LICENSE](LICENSE).

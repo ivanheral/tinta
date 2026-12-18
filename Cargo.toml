@@ -2,7 +2,7 @@
 name = "folio"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "AGPL-3.0-or-later"
 description = "Minimalist, lightweight, cross-platform PDF reader"
 repository = "https://github.com/ivanheral/folio"
 authors = ["Iván"]
@@ -11,7 +11,7 @@ rust-version = "1.85"
 [dependencies]
 eframe = "0.38"
 egui = "0.38"
-pdfium-render = "0.9"
+mupdf = { version = "0.8", default-features = false, features = ["base14-fonts"] }
 directories = "6"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

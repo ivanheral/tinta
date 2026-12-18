@@ -15,7 +15,7 @@ src/
 ├── main.rs      CLI entry: parse args, launch eframe
 ├── lib.rs       library root (enables integration tests)
 ├── app.rs       FolioApp: state machine + egui wiring (input, render, panels)
-├── pdf/mod.rs   PDFium wrapper: open, page metrics, render page → RGBA
+├── pdf/mod.rs   MuPDF wrapper: open, page metrics, render page → RGBA
 ├── ui/mod.rs    shared colors / status text helpers
 ├── input/mod.rs platform-aware modifier handling (Ctrl vs Cmd)
 └── config/mod.rs  state.json persistence (recent files, last page, zoom)
