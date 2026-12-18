@@ -71,13 +71,7 @@ pub struct Layout {
 ///
 /// `avail_w` is the width budget for the page (in `Book` mode this is half
 /// the viewport minus the gap). `ppp` is pixels_per_point.
-pub fn page_size(
-    w_pt: f64,
-    h_pt: f64,
-    avail_w: f32,
-    zoom: &Zoom,
-    ppp: f32,
-) -> (f32, f32) {
+pub fn page_size(w_pt: f64, h_pt: f64, avail_w: f32, zoom: &Zoom, ppp: f32) -> (f32, f32) {
     if w_pt <= 0.0 || h_pt <= 0.0 {
         return (avail_w.max(1.0), avail_w.max(1.0));
     }
@@ -140,9 +134,19 @@ pub fn compute(
                     (0.0, 0.0)
                 };
                 let x0 = (avail_w - if paired { wa + gap + wb } else { wa }) / 2.0;
-                boxes.push(PageBox { x: x0, y, w: wa, h: ha });
+                boxes.push(PageBox {
+                    x: x0,
+                    y,
+                    w: wa,
+                    h: ha,
+                });
                 if paired {
-                    boxes.push(PageBox { x: x0 + wa + gap, y, w: wb, h: hb });
+                    boxes.push(PageBox {
+                        x: x0 + wa + gap,
+                        y,
+                        w: wb,
+                        h: hb,
+                    });
                 }
                 y += ha.max(hb) + gap;
                 i += 2;
@@ -181,7 +185,14 @@ mod tests {
 
     #[test]
     fn continuous_stacks_pages_with_gaps() {
-        let lay = compute(&[LETTER, LETTER], 612.0, &Zoom::FitWidth, ViewMode::Continuous, 1.0, GAP);
+        let lay = compute(
+            &[LETTER, LETTER],
+            612.0,
+            &Zoom::FitWidth,
+            ViewMode::Continuous,
+            1.0,
+            GAP,
+        );
         assert_eq!(lay.boxes.len(), 2);
         let h = 612.0f32 * 792.0 / 612.0; // = 792 at 1:1
         assert!((lay.boxes[0].h - h).abs() < 0.5);
@@ -193,15 +204,36 @@ mod tests {
 
     #[test]
     fn fit_width_uses_available_width() {
-        let lay = compute(&[LETTER], 800.0, &Zoom::FitWidth, ViewMode::Continuous, 1.0, GAP);
+        let lay = compute(
+            &[LETTER],
+            800.0,
+            &Zoom::FitWidth,
+            ViewMode::Continuous,
+            1.0,
+            GAP,
+        );
         assert!((lay.boxes[0].w - 800.0).abs() < 0.01);
         assert!((lay.boxes[0].h - 800.0 * 792.0 / 612.0).abs() < 0.5);
     }
 
     #[test]
     fn percent_zoom_scales_independently_of_viewport() {
-        let a = compute(&[LETTER], 800.0, &Zoom::Percent(100.0), ViewMode::Continuous, 1.0, GAP);
-        let b = compute(&[LETTER], 400.0, &Zoom::Percent(100.0), ViewMode::Continuous, 1.0, GAP);
+        let a = compute(
+            &[LETTER],
+            800.0,
+            &Zoom::Percent(100.0),
+            ViewMode::Continuous,
+            1.0,
+            GAP,
+        );
+        let b = compute(
+            &[LETTER],
+            400.0,
+            &Zoom::Percent(100.0),
+            ViewMode::Continuous,
+            1.0,
+            GAP,
+        );
         assert_eq!(a.boxes[0].w, b.boxes[0].w);
         assert!((a.boxes[0].w - 612.0).abs() < 0.5);
     }

@@ -131,8 +131,10 @@ mod tests {
 
     #[test]
     fn navigation_wraps() {
-        let mut s = SearchState::default();
-        s.hits = vec![hit(0), hit(1), hit(2)];
+        let mut s = SearchState {
+            hits: vec![hit(0), hit(1), hit(2)],
+            ..Default::default()
+        };
         assert_eq!(s.move_current(1).unwrap().page, 0);
         assert_eq!(s.move_current(1).unwrap().page, 1);
         assert_eq!(s.move_current(-1).unwrap().page, 0);

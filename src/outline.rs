@@ -62,13 +62,20 @@ mod tests {
     #[test]
     fn flattens_nested_tree_in_order() {
         let tree = vec![
-            node("Intro", 0, vec![node("History", 1, vec![]), node("Goals", 3, vec![])]),
+            node(
+                "Intro",
+                0,
+                vec![node("History", 1, vec![]), node("Goals", 3, vec![])],
+            ),
             node("", 7, vec![]),
             node("Methods", 9, vec![node("Setup", 10, vec![])]),
         ];
         let flat = flatten(&tree);
         let titles: Vec<&str> = flat.iter().map(|i| i.title.as_str()).collect();
-        assert_eq!(titles, ["Intro", "History", "Goals", "page 8", "Methods", "Setup"]);
+        assert_eq!(
+            titles,
+            ["Intro", "History", "Goals", "page 8", "Methods", "Setup"]
+        );
         let depths: Vec<usize> = flat.iter().map(|i| i.depth).collect();
         assert_eq!(depths, [0, 1, 1, 0, 0, 1]);
         assert_eq!(flat[2].page, 3);

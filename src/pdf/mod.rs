@@ -201,12 +201,12 @@ impl PdfDoc {
 
         let mut budget = 5000usize;
         let mut nodes = Vec::new();
-        if let Some(root) = self.doc.bookmarks().root() {
-            let mut child = root.first_child();
-            while let Some(c) = child {
-                walk(&c, 0, &mut budget, &mut nodes);
-                child = c.next_sibling();
-            }
+        // pdfium-render's `root()` is the first top-level bookmark (not the
+        // /Outlines dict), so walk the sibling chain starting from it.
+        let mut bm = self.doc.bookmarks().root();
+        while let Some(b) = bm {
+            walk(&b, 0, &mut budget, &mut nodes);
+            bm = b.next_sibling();
         }
         flatten(&nodes)
     }

@@ -3,32 +3,40 @@
 Convention: `Ctrl` on Windows/Linux, `Cmd` on macOS (handled by
 `src/input/mod.rs`).
 
-## Implemented (Phase 0)
+## Implemented
 
 | Key | Action |
 |---|---|
-| `J` / `↓` | next page |
-| `K` / `↑` | previous page |
-| `PgDn` / `PgUp` | ±5 pages |
+| `J` / `↓` | scroll down one line |
+| `K` / `↑` | scroll up one line |
+| `PgDn` / `Space` | half-viewport down (+2 pages in book mode) |
+| `PgUp` | half-viewport up (-2 pages in book mode) |
+| `H` / `L` | previous / next page (book mode) |
+| `D` / `U` | half viewport down / up |
 | `Home` / `End` | first / last page |
-| `Ctrl`/`Cmd` + wheel | zoom in/out |
+| `g` / `G` | jump to start / end (`gg` = start, vim-style) |
+| `/` or `Ctrl`/`Cmd`+`F` | open search bar |
+| `n` / `N` | next / previous search hit (Shift+N also works) |
+| `Ctrl`/`Cmd`+`O` | open file (native dialog) |
+| `Ctrl`/`Cmd`+`C` | copy selected text |
+| `Esc` | close search bar / clear selection |
+| `Ctrl`/`Cmd` + wheel | zoom in / out |
+| `Ctrl`/`Cmd`+`+` / `-` / `0` | zoom in / out / fit width |
+| middle-button drag | pan the view |
+| `T` | cycle theme (light → dark → sepia) |
+| `B` | toggle outline panel |
+| `q` | close window |
+| `F11` | toggle fullscreen |
 
-## Planned (Phase 1)
+Mouse: drag to select text; drop a PDF anywhere on the window to open it;
+the status bar has a "goto" page field and a Night filter toggle; the search
+bar has a whole-word toggle.
+
+## Planned (Phase 2+)
 
 | Key | Action |
 |---|---|
-| `H` / `L` | scroll left/right (book mode) |
-| `G` | jump to end; `gg` jump to start |
-| `/` | find (with highlight + `n`/`N` next/prev) |
-| `F` | fullscreen |
-| `Ctrl`/`Cmd` + `O` | open file (native dialog) |
-| `Ctrl`/`Cmd` + `+` / `-` / `0` | zoom in / out / fit width |
-| `Ctrl`/`Cmd` + `W` | close window |
-| `?` | show shortcut overlay |
-
-## Planned (Phase 2)
-
-| Key | Action |
-|---|---|
-| `Ctrl`/`Cmd` + `T` | new window |
+| `Ctrl`/`Cmd`+`T` | new window |
+| `:` | command mode |
+| `?` | shortcut overlay |
 | `Ctrl`/`Cmd` + highlight color keys | annotate |

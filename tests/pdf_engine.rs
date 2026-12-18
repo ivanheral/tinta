@@ -5,8 +5,7 @@
 use folio::pdf::{PdfDoc, PdfQuad};
 
 fn fixture() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/sample.pdf")
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.pdf")
 }
 
 #[test]
@@ -14,8 +13,14 @@ fn opens_sample_and_renders_page_one() {
     let doc = PdfDoc::open(fixture()).expect("open fixture");
     assert_eq!(doc.page_count(), 1);
     let (w_pt, h_pt) = doc.page_size_pt(0).expect("page size");
-    assert!((w_pt - 612.0).abs() < 1.0, "expected US Letter width, got {w_pt}");
-    assert!((h_pt - 792.0).abs() < 1.0, "expected US Letter height, got {h_pt}");
+    assert!(
+        (w_pt - 612.0).abs() < 1.0,
+        "expected US Letter width, got {w_pt}"
+    );
+    assert!(
+        (h_pt - 792.0).abs() < 1.0,
+        "expected US Letter height, got {h_pt}"
+    );
 
     let (pixels, w, h) = doc.render_rgba(0, 300).expect("render");
     assert_eq!(w as usize * h as usize * 4, pixels.len());

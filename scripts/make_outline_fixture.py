@@ -23,9 +23,9 @@ objs = {
     6: stream(S1),
     7: b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
     8: stream(S2),
-    9: b"<< /Title (Chapter One) /Parent 5 0 R /Dest [3 0 R /Fit] /First 11 0 R /Count 1 /Next 10 0 R >>",
-    10: b"<< /Title (Chapter Two) /Parent 5 0 R /Dest [4 0 R /Fit] /Prev 9 0 R >>",
-    11: b"<< /Title (Section 1.1) /Parent 9 0 R /Dest [3 0 R /Fit] >>",
+    9: b"<< /Title (Chapter One) /Dest [3 0 R /Fit] /First 11 0 R /Count 1 /Next 10 0 R >>",
+    10: b"<< /Title (Chapter Two) /Dest [4 0 R /Fit] /Prev 9 0 R >>",
+    11: b"<< /Title (Section 1.1) /Dest [3 0 R /Fit] >>",
 }
 
 out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")

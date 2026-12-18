@@ -31,13 +31,13 @@ BT /F1 24 Tf 72 720 Td (Chapter Two) Tj ET
 endstream
 endobj
 9 0 obj
-<< /Title (Chapter One) /Parent 5 0 R /Dest [3 0 R /Fit] /First 11 0 R /Count 1 /Next 10 0 R >>
+<< /Title (Chapter One) /Dest [3 0 R /Fit] /First 11 0 R /Count 1 /Next 10 0 R >>
 endobj
 10 0 obj
-<< /Title (Chapter Two) /Parent 5 0 R /Dest [4 0 R /Fit] /Prev 9 0 R >>
+<< /Title (Chapter Two) /Dest [4 0 R /Fit] /Prev 9 0 R >>
 endobj
 11 0 obj
-<< /Title (Section 1.1) /Parent 9 0 R /Dest [3 0 R /Fit] >>
+<< /Title (Section 1.1) /Dest [3 0 R /Fit] >>
 endobj
 xref
 0 12
@@ -51,10 +51,10 @@ xref
 0000000559 00000 n 
 0000000629 00000 n 
 0000000721 00000 n 
-0000000832 00000 n 
-0000000920 00000 n 
+0000000818 00000 n 
+0000000892 00000 n 
 trailer
 << /Size 12 /Root 1 0 R >>
 startxref
-996
+954
 %%EOF

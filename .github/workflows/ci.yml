@@ -26,3 +26,7 @@ jobs:
         run: cargo build --all-targets
       - name: Test
         run: cargo test
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Fmt
+        run: cargo fmt --check

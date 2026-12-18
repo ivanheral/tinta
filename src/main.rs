@@ -16,7 +16,9 @@ fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
             "-h" | "--help" => {
-                println!("usage: folio [file.pdf] [--page N] [--zoom N] [--theme light|dark|sepia]");
+                println!(
+                    "usage: folio [file.pdf] [--page N] [--zoom N] [--theme light|dark|sepia]"
+                );
                 return Ok(());
             }
             "--page" => {

@@ -9,11 +9,16 @@ No telemetry. No accounts. No AI. No cluttered menus. No perceptible load times.
 - **Platforms:** Windows x64 · Linux x64/ARM64 (X11 + Wayland) · macOS (Apple Silicon + x64)
 - **License:** MIT
 
-## Status
+## Features
 
-Phase 0 — skeleton. Currently: open a PDF from the CLI, render the current
-page (HiDPI-crisp), navigate pages, zoom. See `docs/` for architecture and
-the phase plan.
+- Continuous scroll and book (spread) modes, with page virtualization: only
+  visible pages are rendered, kept in an LRU texture cache.
+- Outline (bookmarks) panel, incremental full-text search with highlighting
+  and whole-word option, drag text selection with clipboard copy.
+- Vim-style keyboard navigation, zoom (fit-width / percent), light/dark/sepia
+  themes plus a night filter.
+- Drag & drop a PDF onto the window, or open from the centered button / CLI.
+- Remembers page, zoom and theme per file; recent-files list.
 
 ## Build from source
 
@@ -30,20 +35,37 @@ cargo run --release -- path/to/file.pdf
 The app locates PDFium next to the executable, in `third_party/pdfium/`,
 or via the `FOLIO_PDFIUM` environment variable.
 
-## Keyboard (Phase 0 subset)
+## Usage
+
+```
+folio [file.pdf] [--page N] [--zoom N] [--theme light|dark|sepia]
+```
+
+Without a file, folio reopens the last one (or shows the welcome screen with
+the recent-files list).
+
+## Keyboard
 
 | Key | Action |
 |---|---|
-| `J` / `↓` / `PgDn` | next page(s) |
-| `K` / `↑` / `PgUp` | previous page(s) |
-| `Home` / `End` | first / last page |
-| `Ctrl`/`Cmd` + wheel | zoom |
+| `J` / `↓` / `PgDn` / `Space` | scroll down / next page(s) |
+| `K` / `↑` / `PgUp` | scroll up / previous page(s) |
+| `Home` / `End` / `g` / `G` | first / last page (`gg` also works) |
+| `H` / `L` | previous / next page (book mode) |
+| `D` / `U` | half page down / up |
+| `n` / `N` | next / previous search hit |
+| `/` or `Ctrl`/`Cmd`+`F` | find |
+| `Ctrl`/`Cmd`+`O` | open file |
+| `Ctrl`/`Cmd`+`C` | copy selection |
+| `Ctrl`/`Cmd`+wheel, `+` / `-` / `0` | zoom |
+| middle-drag | pan |
+| `T` theme · `B` outline · `Esc` close overlay · `q` quit · `F11` fullscreen |
 
-Full keybinding plan (Vim-style, search, fullscreen): `docs/KEYBINDINGS.md`.
+Full list: `docs/KEYBINDINGS.md`.
 
 ## CI / Releases
 
-- `ci.yml`: build + test on Windows, Linux and macOS for every push/PR.
+- `ci.yml`: build + test + clippy + fmt on Windows, Linux and macOS for every push/PR.
 - `release.yml`: on `v*` tags, builds packaged binaries for the three
   platforms as workflow artifacts (installers and notarization land in
   Phase 3).

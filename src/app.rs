@@ -8,7 +8,6 @@
 //! the `Context`) and `ui()` (painting, gets a root `&mut Ui`).
 
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::path::PathBuf;
 
 use eframe::egui;
@@ -117,51 +116,6 @@ pub struct CliOpts {
     pub page: Option<usize>,
     pub zoom: Option<f64>,
     pub theme: Option<Theme>,
-}
-
-impl CliOpts {
-    /// Parse `folio [file.pdf] [--page N] [--zoom N] [--theme NAME]`.
-    ///
-    /// Unknown flags are ignored; the first non-flag argument is the file.
-    pub fn parse() -> Self {
-        let mut opts = CliOpts::default();
-        let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-        let mut i = 0;
-        while i < args.len() {
-            let arg = args[i].to_string_lossy().into_owned();
-            match arg.as_str() {
-                "--page" if i + 1 < args.len() => {
-                    i += 1;
-                    opts.page = args[i].to_string_lossy().parse().ok();
-                }
-                "--zoom" if i + 1 < args.len() => {
-                    i += 1;
-                    opts.zoom = args[i].to_string_lossy().parse().ok();
-                }
-                "--theme" if i + 1 < args.len() => {
-                    i += 1;
-                    opts.theme = parse_theme(&args[i].to_string_lossy());
-                }
-                other if other.starts_with("--") => {}
-                _ => {
-                    if opts.path.is_none() {
-                        opts.path = Some(PathBuf::from(arg));
-                    }
-                }
-            }
-            i += 1;
-        }
-        opts
-    }
-}
-
-fn parse_theme(s: &str) -> Option<Theme> {
-    match s.to_ascii_lowercase().as_str() {
-        "light" => Some(Theme::Light),
-        "dark" => Some(Theme::Dark),
-        "sepia" => Some(Theme::Sepia),
-        _ => None,
-    }
 }
 
 impl FolioApp {
@@ -283,7 +237,10 @@ impl FolioApp {
     }
 
     fn pick_file(&mut self) {
-        if let Some(path) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).pick_file() {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("PDF", &["pdf"])
+            .pick_file()
+        {
             self.open(&path);
         }
     }
@@ -411,7 +368,14 @@ impl FolioApp {
                     let texture =
                         ctx.load_texture(format!("page-{i}"), image, egui::TextureOptions::LINEAR);
                     let bytes = (w as usize) * (h as usize) * 4;
-                    self.cache.insert(key, CachedPage { texture, bytes, used: self.clock });
+                    self.cache.insert(
+                        key,
+                        CachedPage {
+                            texture,
+                            bytes,
+                            used: self.clock,
+                        },
+                    );
                 }
                 Err(err) => {
                     self.error = Some(err.to_string());
@@ -420,7 +384,14 @@ impl FolioApp {
         }
         let mut total: usize = self.cache.values().map(|c| c.bytes).sum();
         while self.cache.len() > MAX_CACHED || total > TEX_BUDGET {
-            let Some(v) = self.cache.iter().min_by_key(|(_, c)| c.used).map(|(k, c)| (*k, c.bytes)) else { break };
+            let Some(v) = self
+                .cache
+                .iter()
+                .min_by_key(|(_, c)| c.used)
+                .map(|(k, c)| (*k, c.bytes))
+            else {
+                break;
+            };
             total = total.saturating_sub(v.1);
             self.cache.remove(&v.0);
         }
@@ -514,7 +485,11 @@ impl FolioApp {
                             self.set_hint("No text in selection".into());
                         } else {
                             let n = text.chars().count();
-                            self.selection = Some(Selection { page: drag.page, quad, text });
+                            self.selection = Some(Selection {
+                                page: drag.page,
+                                quad,
+                                text,
+                            });
                             self.set_hint(format!("Selected {n} characters — Ctrl+C to copy"));
                         }
                     }
@@ -561,7 +536,9 @@ impl FolioApp {
 
     /// Keep `page_index` in sync with the topmost visible page.
     fn update_page_index(&mut self) {
-        let Some(lay) = self.layout.as_ref() else { return };
+        let Some(lay) = self.layout.as_ref() else {
+            return;
+        };
         if lay.boxes.is_empty() {
             return;
         }
@@ -800,7 +777,9 @@ fn paint_overlay(
     round: f32,
 ) {
     let Some((i, q)) = item else { return };
-    let Some(&(w_pt, h_pt)) = sizes.get(i) else { return };
+    let Some(&(w_pt, h_pt)) = sizes.get(i) else {
+        return;
+    };
     let Some(b) = lay.boxes.get(i) else { return };
     let r = quad_to_screen(origin, *b, q, b.w / w_pt as f32, h_pt as f32);
     painter.rect_filled(r, round, color);
@@ -816,30 +795,6 @@ fn apply_zoom(zoom: Zoom, delta: f64) -> Zoom {
     // 114.99999999999999) and the status-bar label is stable.
     let next = (base * (1.0 + delta)).clamp(ZOOM_MIN, ZOOM_MAX);
     Zoom::Percent((next * 10.0).round() / 10.0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn zoom_delta_from_fit_width() {
-        let Zoom::Percent(p) = apply_zoom(Zoom::FitWidth, 0.15) else {
-            panic!("expected percent zoom")
-        };
-        assert!((p - 115.0).abs() < 1e-9, "got {p}");
-    }
-
-    #[test]
-    fn zoom_delta_percent() {
-        assert_eq!(apply_zoom(Zoom::Percent(100.0), -0.25), Zoom::Percent(75.0));
-    }
-
-    #[test]
-    fn zoom_clamped() {
-        assert_eq!(apply_zoom(Zoom::Percent(800.0), 1.0), Zoom::Percent(800.0));
-        assert_eq!(apply_zoom(Zoom::Percent(25.0), -1.0), Zoom::Percent(25.0));
-    }
 }
 
 impl eframe::App for FolioApp {
@@ -899,13 +854,10 @@ impl eframe::App for FolioApp {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.doc.is_some() {
-                        ui.label(ui::status_text(&self.zoom.label()));
+                        ui.label(ui::status_text(self.zoom.label().as_str()));
                         ui.label(ui::status_text(self.mode.label()));
-                        ui.label(ui::status_text(&format!(
-                            "{}/{}",
-                            self.page_index + 1,
-                            self.page_sizes.len()
-                        )));
+                        let pages = format!("{}/{}", self.page_index + 1, self.page_sizes.len());
+                        ui.label(ui::status_text(&pages));
                         let jump = ui.add(
                             egui::TextEdit::singleline(&mut self.jump)
                                 .hint_text("goto")
@@ -928,38 +880,38 @@ impl eframe::App for FolioApp {
         // Search bar (animated, hidden until `/` or Ctrl+F)
         let mut search_open = self.search.active;
         egui::Panel::top("search").show_collapsible(ui, &mut search_open, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(ui::status_text("Search"));
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.search.query)
-                            .hint_text("type, then Enter")
-                            .desired_width(260.0),
-                    );
-                    if self.search.want_focus {
-                        resp.request_focus();
-                        self.search.want_focus = false;
-                    }
-                    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if esc {
-                        self.search.close();
-                    } else if enter && !self.search.query.trim().is_empty() {
-                        let q = self.search.query.trim().to_string();
-                        self.search.query = q.clone();
-                        self.search.start(q);
-                    }
-                    ui.separator();
-                    ui.checkbox(&mut self.search.whole_word, "Whole word");
-                    if self.search.scanning {
-                        ui.label(ui::status_text("scanning…"));
-                    } else if !self.search.hits.is_empty() {
-                        ui.label(ui::status_text(&format!(
-                            "{} results — n/N to navigate",
-                            self.search.hits.len()
-                        )));
-                    }
-                });
+            ui.horizontal(|ui| {
+                ui.label(ui::status_text("Search"));
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.search.query)
+                        .hint_text("type, then Enter")
+                        .desired_width(260.0),
+                );
+                if self.search.want_focus {
+                    resp.request_focus();
+                    self.search.want_focus = false;
+                }
+                let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if esc {
+                    self.search.close();
+                } else if enter && !self.search.query.trim().is_empty() {
+                    let q = self.search.query.trim().to_string();
+                    self.search.query = q.clone();
+                    self.search.start(q);
+                }
+                ui.separator();
+                ui.checkbox(&mut self.search.whole_word, "Whole word");
+                if self.search.scanning {
+                    ui.label(ui::status_text("scanning…"));
+                } else if !self.search.hits.is_empty() {
+                    ui.label(ui::status_text(&format!(
+                        "{} results — n/N to navigate",
+                        self.search.hits.len()
+                    )));
+                }
             });
+        });
         self.search.active = search_open;
 
         // Outline panel (animated, toggled with `b`)
@@ -1102,7 +1054,10 @@ impl eframe::App for FolioApp {
                             painter.image(
                                 t.id(),
                                 r,
-                                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
                                 egui::Color32::WHITE,
                             );
                         }
@@ -1114,9 +1069,49 @@ impl eframe::App for FolioApp {
                 if self.state.night {
                     painter.rect_filled(area_rect, 0.0, egui::Color32::from_black_alpha(110));
                 }
-                paint_overlay(&painter, origin, &lay, &self.page_sizes, hl, self.theme.highlight(), 0.0);
-                paint_overlay(&painter, origin, &lay, &self.page_sizes, sel, self.theme.selection(), 1.0);
+                paint_overlay(
+                    painter,
+                    origin,
+                    &lay,
+                    &self.page_sizes,
+                    hl,
+                    self.theme.highlight(),
+                    0.0,
+                );
+                paint_overlay(
+                    painter,
+                    origin,
+                    &lay,
+                    &self.page_sizes,
+                    sel,
+                    self.theme.selection(),
+                    1.0,
+                );
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_delta_from_fit_width() {
+        let Zoom::Percent(p) = apply_zoom(Zoom::FitWidth, 0.15) else {
+            panic!("expected percent zoom")
+        };
+        assert!((p - 115.0).abs() < 1e-9, "got {p}");
+    }
+
+    #[test]
+    fn zoom_delta_percent() {
+        assert_eq!(apply_zoom(Zoom::Percent(100.0), -0.25), Zoom::Percent(75.0));
+    }
+
+    #[test]
+    fn zoom_clamped() {
+        assert_eq!(apply_zoom(Zoom::Percent(800.0), 1.0), Zoom::Percent(800.0));
+        assert_eq!(apply_zoom(Zoom::Percent(25.0), -1.0), Zoom::Percent(25.0));
     }
 }
