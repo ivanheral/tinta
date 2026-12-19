@@ -1,0 +1,205 @@
+//! Page tree navigation and page metrics.
+//!
+//! Everything is iterative (explicit loops, no recursion): `/Pages` trees can
+//! be a million levels deep (the `infinito` monster), and MuPDF's recursive
+//! page-map build stack-overflows on them. Page count is O(1) via `/Count`;
+//! navigation walks `/Kids` accumulating counts; inheritable attributes walk
+//! `/Parent` with a visited set.
+
+use std::collections::HashSet;
+
+use crate::error::{Error, Result};
+use crate::lex::Val;
+use crate::store::Store;
+
+/// Page geometry in points, with `/Rotate` applied.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageMetrics {
+    pub w_pt: f64,
+    pub h_pt: f64,
+    pub rotate: i64,
+}
+
+/// Resolve `/Root` -> catalog -> `/Pages` reference.
+pub fn root_pages(store: &Store) -> Result<u32> {
+    let cat = store
+        .xref
+        .root
+        .ok_or_else(|| Error("no /Root in trailer/xref".into()))?;
+    let v = store
+        .get(cat)?
+        .ok_or_else(|| Error("catalog object missing".into()))?;
+    let dict = v
+        .as_dict()
+        .ok_or_else(|| Error("catalog is not a dict".into()))?;
+    dict.get_ref(b"Pages")
+        .map(|(n, _)| n)
+        .ok_or_else(|| Error("catalog missing /Pages".into()))
+}
+
+/// Total page count: O(1) from the root `/Pages` node's `/Count`.
+pub fn page_count(store: &Store) -> Result<u64> {
+    let root = root_pages(store)?;
+    let v = store
+        .get(root)?
+        .ok_or_else(|| Error("root pages node missing".into()))?;
+    let dict = v
+        .as_dict()
+        .ok_or_else(|| Error("root pages node is not a dict".into()))?;
+    let c = dict
+        .get_int(b"Count")
+        .ok_or_else(|| Error("root pages node missing /Count".into()))?;
+    if c < 0 {
+        return Err(Error("negative /Count".into()));
+    }
+    Ok(c as u64)
+}
+
+/// Locate the object number of page `idx` (0-based). Iterative descent.
+pub fn page_obj(store: &Store, idx: u64) -> Result<u32> {
+    let root = root_pages(store)?;
+    let count = page_count(store)?;
+    if idx >= count {
+        return Err(Error(format!("page {idx} out of range (count {count})")));
+    }
+    let mut node = root;
+    let mut skip = idx;
+    // Step cap: a malformed/cyclic tree must not loop forever.
+    let max_steps = (count.saturating_mul(2) + 4096).min(64_000_000);
+    for _ in 0..max_steps {
+        let v = store
+            .get(node)?
+            .ok_or_else(|| Error("pages node missing".into()))?;
+        let dict = v
+            .as_dict()
+            .ok_or_else(|| Error("pages node is not a dict".into()))?;
+        let kids = dict
+            .get(b"Kids")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| Error("pages node missing /Kids".into()))?;
+        let mut descended = false;
+        for kid in kids {
+            let (kn, _) = kid
+                .as_ref()
+                .ok_or_else(|| Error("kids entry is not a ref".into()))?;
+            let kv = store
+                .get(kn)?
+                .ok_or_else(|| Error("kid object missing".into()))?;
+            let kd = kv
+                .as_dict()
+                .ok_or_else(|| Error("kid is not a dict".into()))?;
+            let is_pages = kd.contains_key(b"Kids")
+                || matches!(kd.get(b"Type"), Some(Val::Name(n)) if &**n == b"Pages");
+            if is_pages {
+                let c = kd
+                    .get_int(b"Count")
+                    .filter(|c| *c >= 0)
+                    .map(|c| c as u64)
+                    .unwrap_or(0);
+                if skip < c {
+                    node = kn;
+                    descended = true;
+                    break;
+                }
+                skip -= c;
+            } else {
+                if skip == 0 {
+                    return Ok(kn);
+                }
+                skip -= 1;
+            }
+        }
+        if !descended {
+            return Err(Error("page tree malformed (kids exhausted)".into()));
+        }
+    }
+    Err(Error("page tree too deep / cyclic".into()))
+}
+
+/// Walk `/Parent` chain (iteratively, cycle-guarded) looking for `key`.
+fn inherit<'a>(store: &Store<'a>, page: u32, key: &[u8]) -> Result<Option<Val<'a>>> {
+    let mut cur = page;
+    let mut seen: HashSet<u32> = HashSet::new();
+    loop {
+        let Some(v) = store.get(cur)? else {
+            return Ok(None);
+        };
+        let Some(d) = v.as_dict() else {
+            return Ok(None);
+        };
+        if let Some(x) = d.get(key) {
+            return Ok(Some(x.clone()));
+        }
+        match d.get(b"Parent").and_then(|v| v.as_ref().map(|(p, _)| p)) {
+            Some(p) if seen.insert(p) => cur = p,
+            _ => return Ok(None),
+        }
+    }
+}
+
+fn box_nums(store: &Store, page: u32, key: &[u8]) -> Result<Option<[f64; 4]>> {
+    match inherit(store, page, key)? {
+        None => Ok(None),
+        Some(v) => {
+            let a = v
+                .as_array()
+                .ok_or_else(|| Error("/MediaBox or /CropBox not an array".into()))?;
+            if a.len() != 4 {
+                return Err(Error("box array must have 4 numbers".into()));
+            }
+            let mut out = [0.0; 4];
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = a[i]
+                    .as_f64()
+                    .ok_or_else(|| Error("box entry not a number".into()))?;
+            }
+            Ok(Some(out))
+        }
+    }
+}
+
+/// Page metrics: visible box (CropBox intersect MediaBox) scaled by
+/// `/UserUnit`, with `/Rotate` applied. All arithmetic in `f64`.
+pub fn page_metrics(store: &Store, idx: u64) -> Result<PageMetrics> {
+    let pn = page_obj(store, idx)?;
+    let mb =
+        box_nums(store, pn, b"MediaBox")?.ok_or_else(|| Error("no MediaBox reachable".into()))?;
+    let mut x0 = mb[0].min(mb[2]);
+    let mut y0 = mb[1].min(mb[3]);
+    let mut x1 = mb[0].max(mb[2]);
+    let mut y1 = mb[1].max(mb[3]);
+    if let Some(cb) = box_nums(store, pn, b"CropBox")? {
+        x0 = x0.max(cb[0].min(cb[2]));
+        y0 = y0.max(cb[1].min(cb[3]));
+        x1 = x1.min(cb[0].max(cb[2]));
+        y1 = y1.min(cb[1].max(cb[3]));
+        if x1 < x0 || y1 < y0 {
+            return Err(Error("empty visible box".into()));
+        }
+    }
+    let uu = match inherit(store, pn, b"UserUnit")? {
+        Some(v) => v
+            .as_f64()
+            .filter(|u| u.is_finite() && *u > 0.0)
+            .unwrap_or(1.0),
+        None => 1.0,
+    };
+    let rotate = match inherit(store, pn, b"Rotate")? {
+        Some(v) => v.as_i64().unwrap_or(0),
+        None => 0,
+    };
+    let rotate = ((rotate % 360) + 360) % 360;
+    let mut w = (x1 - x0).abs() * uu;
+    let mut h = (y1 - y0).abs() * uu;
+    if rotate == 90 || rotate == 270 {
+        std::mem::swap(&mut w, &mut h);
+    }
+    if !w.is_finite() || !h.is_finite() {
+        return Err(Error("non-finite page size".into()));
+    }
+    Ok(PageMetrics {
+        w_pt: w,
+        h_pt: h,
+        rotate,
+    })
+}

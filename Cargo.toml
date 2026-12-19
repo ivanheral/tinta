@@ -8,10 +8,20 @@ repository = "https://github.com/ivanheral/tinta"
 authors = ["Iván"]
 rust-version = "1.85"
 
+[workspace]
+members = [".", "engine"]
+
+# mimalloc is cfg-gated off for debug/test profiles (MSVC CRT mismatch with
+# mupdf-sys), so cargo flags it "unused" there; it is used in release builds.
+[lints.cargo]
+unused_dependencies = "allow"
+
 [dependencies]
 eframe = "0.38"
 egui = "0.38"
 mupdf = { version = "0.8", default-features = false, features = ["base14-fonts"] }
+tinta-engine = { path = "engine" }
+mimalloc = "0.1"
 directories = "6"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

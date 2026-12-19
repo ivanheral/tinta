@@ -113,6 +113,11 @@ fn open_document(path: &Path) -> Result<Document> {
 /// A loaded PDF document.
 pub struct PdfDoc {
     doc: Document,
+    /// Own lazy parser (mmap + xref + iterative page index). `None` when the
+    /// engine could not parse the file (then MuPDF handles everything, as
+    /// before). The engine answers `page_count`/`page_size_pt` without MuPDF's
+    /// recursive page-tree walk, which stack-overflows on degenerate trees.
+    engine: Option<tinta_engine::Doc>,
     source: PathBuf,
 }
 
@@ -122,7 +127,12 @@ impl PdfDoc {
         let path = path.as_ref().to_path_buf();
         let doc = open_document(&path)
             .with_context(|| format!("failed to load PDF: {}", path.display()))?;
-        Ok(Self { doc, source: path })
+        let engine = tinta_engine::Doc::open(&path).ok();
+        Ok(Self {
+            doc,
+            engine,
+            source: path,
+        })
     }
 
     pub fn source(&self) -> &Path {
@@ -130,6 +140,11 @@ impl PdfDoc {
     }
 
     pub fn page_count(&self) -> usize {
+        if let Some(e) = &self.engine {
+            if let Ok(n) = e.page_count() {
+                return usize::try_from(n).unwrap_or(usize::MAX);
+            }
+        }
         self.doc
             .page_count()
             .map(|n| n.max(0) as usize)
@@ -147,8 +162,13 @@ impl PdfDoc {
             .with_context(|| format!("failed to load page {}", index + 1))
     }
 
-    /// Page dimensions in PDF points (1/72 inch).
+    /// Page dimensions in PDF points (1/72 inch), rotate/user-unit aware.
     pub fn page_size_pt(&self, index: usize) -> Result<(f64, f64)> {
+        if let Some(e) = &self.engine {
+            if let Ok(m) = e.page_metrics(index as u64) {
+                return Ok((m.w_pt, m.h_pt));
+            }
+        }
         let b = self.page(index)?.bounds()?;
         Ok(((b.x1 - b.x0) as f64, (b.y1 - b.y0) as f64))
     }

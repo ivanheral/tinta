@@ -4,6 +4,16 @@ use std::path::PathBuf;
 use tinta::app::{CliOpts, TintaApp};
 use tinta::theme::Theme;
 
+// Mission phase 1: mimalloc as the global allocator (arena workloads hammer
+// the allocator with millions of small object-stream/xref allocations).
+// Gated off for debug/test profiles: mupdf-sys compiles its C library with the
+// release CRT (/MD) regardless of profile, while mimalloc-sys follows cargo's
+// profile — mixing debug/release CRTs fails the MSVC link (LNK2038). Release
+// builds (the shipped binary and `tinta --arena`) keep mimalloc.
+#[cfg(all(not(debug_assertions), not(test)))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> anyhow::Result<()> {
     // Arena bench mode (pdf-arena): tinta --arena FICHERO LADO_PX PREFIJO PAGINA...
     let argv: Vec<String> = std::env::args().collect();

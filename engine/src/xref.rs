@@ -1,0 +1,314 @@
+//! Cross-reference layer: classic tables and compressed xref streams
+//! (PDF 1.5+), `/Prev` chains with cycle detection. Nothing beyond the xref
+//! stream itself is decompressed at open time.
+
+use std::collections::HashSet;
+
+use crate::decompress;
+use crate::error::{Error, Result};
+use crate::lex::{Parser, Val};
+
+/// One cross-reference entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Entry {
+    Free,
+    /// Normal object at a file offset, with its generation.
+    Norm {
+        off: u64,
+        gen: u16,
+    },
+    /// Object `idx` inside object stream `stm`.
+    InStm {
+        stm: u32,
+        idx: u32,
+    },
+}
+
+/// Merged xref table indexed by object number.
+#[derive(Debug, Clone)]
+pub struct Xref {
+    pub entries: Vec<Entry>,
+    /// Catalog object number from the newest trailer/xref-dict `/Root`.
+    pub root: Option<u32>,
+}
+
+impl Xref {
+    pub fn get(&self, num: u32) -> Option<Entry> {
+        self.entries.get(num as usize).copied()
+    }
+
+    /// Load the xref chain starting at `startxref_offset`. Newer sections
+    /// (reached first) override older ones; `/Prev` cycles terminate safely.
+    pub fn load(d: &[u8], startxref_offset: u64) -> Result<Self> {
+        let mut sections = Vec::new();
+        let mut seen_offsets: HashSet<u64> = HashSet::new();
+        let mut cur = Some(startxref_offset);
+        while let Some(off) = cur {
+            if !seen_offsets.insert(off) {
+                break; // /Prev cycle: stop, keep what we have.
+            }
+            let sec = parse_section(d, off as usize)?;
+            cur = sec.prev;
+            sections.push(sec);
+        }
+        if sections.is_empty() {
+            return Err(Error("empty xref chain".into()));
+        }
+        let size = sections.iter().map(|s| s.size).max().unwrap_or(0) as usize;
+        let mut entries = vec![Entry::Free; size];
+        for sec in sections.iter().rev() {
+            for (num, e) in &sec.items {
+                if (*num as usize) < entries.len() {
+                    entries[*num as usize] = *e;
+                }
+            }
+        }
+        // Newest section wins for /Root.
+        let root = sections.iter().find_map(|s| s.root);
+        Ok(Self { entries, root })
+    }
+}
+
+struct Section {
+    items: Vec<(u32, Entry)>,
+    size: u32,
+    prev: Option<u64>,
+    root: Option<u32>,
+}
+
+fn skip_ws(d: &[u8], mut off: usize) -> usize {
+    while off < d.len() && d[off].is_ascii_whitespace() {
+        off += 1;
+    }
+    off
+}
+
+fn read_uint(d: &[u8], off: &mut usize) -> Option<u64> {
+    while *off < d.len() && d[*off].is_ascii_whitespace() {
+        *off += 1;
+    }
+    let mut v = 0u64;
+    let mut any = false;
+    while *off < d.len() && d[*off].is_ascii_digit() {
+        v = v.saturating_mul(10).saturating_add((d[*off] - b'0') as u64);
+        *off += 1;
+        any = true;
+    }
+    if any {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// Classic `xref` table: subsections of fixed 20-byte entries.
+fn parse_table(d: &[u8], off: usize) -> Result<Section> {
+    let mut off = skip_ws(d, off);
+    if !d[off..].starts_with(b"xref") {
+        return Err(Error("expected xref keyword".into()));
+    }
+    off += 4;
+    let mut items = Vec::new();
+    let mut size = 0u32;
+    loop {
+        off = skip_ws(d, off);
+        let Some(start) = read_uint(d, &mut off) else {
+            break;
+        };
+        let Some(count) = read_uint(d, &mut off) else {
+            return Err(Error("malformed xref subsection".into()));
+        };
+        if count > 64_000_000 || start > u32::MAX as u64 {
+            return Err(Error("xref subsection out of range".into()));
+        }
+        off = skip_ws(d, off); // entries start after the header line break
+        for i in 0..count {
+            if off + 20 > d.len() {
+                return Err(Error("truncated xref entry".into()));
+            }
+            let ent = &d[off..off + 20];
+            off += 20;
+            let obj_off = std::str::from_utf8(&ent[0..10])
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let gen = std::str::from_utf8(&ent[11..16])
+                .ok()
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            let e = if ent[17] == b'n' && obj_off != 0 {
+                Entry::Norm { off: obj_off, gen }
+            } else {
+                Entry::Free
+            };
+            items.push((start as u32 + i as u32, e));
+        }
+        size = size.max(start as u32 + count as u32);
+    }
+    // Trailer dict (if present) carries /Root.
+    let mut root = None;
+    let after = skip_ws(d, off);
+    if d[after..].starts_with(b"trailer") {
+        let mut p = Parser::new(&d[(after + 7).min(d.len())..]);
+        if let Some(Val::Dict(dict)) = p.next_val() {
+            root = dict.get_ref(b"Root").map(|(n, _)| n);
+        }
+    }
+    Ok(Section {
+        items,
+        size,
+        prev: None,
+        root,
+    })
+}
+
+fn parse_section(d: &[u8], off: usize) -> Result<Section> {
+    let off = skip_ws(d, off);
+    if d[off..].starts_with(b"xref") {
+        return parse_table(d, off);
+    }
+    parse_xref_stream(d, off)
+}
+
+/// Compressed xref stream object (`N G obj << /Type /XRef ... >> stream`).
+fn parse_xref_stream(d: &[u8], off: usize) -> Result<Section> {
+    let mut p = Parser::new(&d[off.min(d.len())..]);
+    let _n = p.next_val();
+    let _g = p.next_val();
+    if p.next_op() != Some(&b"obj"[..]) {
+        return Err(Error("expected obj keyword".into()));
+    }
+    let v = p
+        .next_val()
+        .ok_or_else(|| Error("xref stream dict missing".into()))?;
+    let Some(dict) = v.as_dict() else {
+        return Err(Error("xref object is not a dict".into()));
+    };
+    if !matches!(dict.get(b"Type"), Some(Val::Name(n)) if &**n == b"XRef") {
+        return Err(Error("xref object missing /Type /XRef".into()));
+    }
+    let size = dict
+        .get_int(b"Size")
+        .filter(|s| *s >= 0)
+        .map(|s| s as u32)
+        .unwrap_or(0);
+    let prev = match dict.get(b"Prev") {
+        Some(Val::Int(v)) if *v >= 0 => Some(*v as u64),
+        Some(Val::Array(a)) => a
+            .first()
+            .and_then(|x| x.as_i64())
+            .filter(|v| *v >= 0)
+            .map(|v| v as u64),
+        _ => None,
+    };
+    let w = match dict.get(b"W").and_then(|v| v.as_array()) {
+        Some(a) if a.len() == 3 => {
+            let mut it = a.iter().map(|v| v.as_i64().filter(|n| *n >= 0));
+            match (it.next(), it.next(), it.next()) {
+                (Some(Some(a)), Some(Some(b)), Some(Some(c))) => {
+                    [a as usize, b as usize, c as usize]
+                }
+                _ => return Err(Error("malformed /W".into())),
+            }
+        }
+        _ => return Err(Error("xref stream missing /W".into())),
+    };
+    let index: Vec<(u32, u32)> = match dict.get(b"Index").and_then(|v| v.as_array()) {
+        Some(a) => {
+            let mut out = Vec::new();
+            let mut it = a.iter();
+            while let Some(s) = it.next() {
+                let Some(c) = it.next() else {
+                    return Err(Error("odd /Index".into()));
+                };
+                out.push((
+                    s.as_i64().filter(|n| *n >= 0).unwrap_or(0) as u32,
+                    c.as_i64().filter(|n| *n >= 0).unwrap_or(0) as u32,
+                ));
+            }
+            if out.is_empty() {
+                vec![(0, size)]
+            } else {
+                out
+            }
+        }
+        None => vec![(0, size)],
+    };
+    match dict.get(b"Filter") {
+        None => {}
+        Some(Val::Name(n)) if &**n == b"FlateDecode" => {}
+        Some(Val::Array(a))
+            if a.len() == 1 && matches!(&a[0], Val::Name(n) if &**n == b"FlateDecode") => {}
+        _ => return Err(Error("unsupported xref stream filter".into())),
+    }
+    if dict.contains_key(b"DecodeParms") {
+        return Err(Error("xref stream with DecodeParms unsupported".into()));
+    }
+    let Some(len) = dict
+        .get_int(b"Length")
+        .filter(|l| *l >= 0)
+        .map(|l| l as usize)
+    else {
+        return Err(Error("xref stream /Length missing or indirect".into()));
+    };
+    let Some(start_rel) = p.enter_stream() else {
+        return Err(Error("xref stream data missing".into()));
+    };
+    let start = off + start_rel;
+    let end = start + len;
+    if end > d.len() {
+        return Err(Error("xref stream length beyond EOF".into()));
+    }
+    let raw = decompress::flate(&d[start..end])?;
+    let entry_size: usize = w.iter().sum();
+    let mut items = Vec::new();
+    let mut pos = 0;
+    for (istart, icount) in index {
+        for i in 0..icount {
+            if pos + entry_size > raw.len() {
+                return Err(Error("truncated xref stream data".into()));
+            }
+            let (t, f1, f2) = decode_row(&raw[pos..pos + entry_size], w);
+            pos += entry_size;
+            let e = match t {
+                1 => Entry::Norm {
+                    off: f1,
+                    gen: f2 as u16,
+                },
+                2 => Entry::InStm {
+                    stm: f1 as u32,
+                    idx: f2 as u32,
+                },
+                _ => Entry::Free,
+            };
+            items.push((istart.saturating_add(i), e));
+        }
+    }
+    let root = dict.get_ref(b"Root").map(|(n, _)| n);
+    Ok(Section {
+        items,
+        size,
+        prev,
+        root,
+    })
+}
+
+fn decode_row(row: &[u8], w: [usize; 3]) -> (u8, u64, u64) {
+    let mut pos = 0;
+    let field = |row: &[u8], pos: &mut usize, width: usize| -> u64 {
+        if width == 0 {
+            return 0;
+        }
+        let end = (*pos + width).min(row.len());
+        let mut v = 0u64;
+        for &b in &row[*pos..end] {
+            v = (v << 8) | b as u64;
+        }
+        *pos = end;
+        v
+    };
+    let t = field(row, &mut pos, w[0]) as u8;
+    let f1 = field(row, &mut pos, w[1]);
+    let f2 = field(row, &mut pos, w[2]);
+    (t, f1, f2)
+}

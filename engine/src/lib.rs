@@ -1,0 +1,101 @@
+//! `tinta-engine`: lazy, iterative PDF parsing for `tinta`.
+//!
+//! Design goals (see docs/ARCHITECTURE.md):
+//! - O(1) open: locate `startxref`, parse the xref chain, read `/Count`.
+//!   No object streams, page trees or outlines are touched at open.
+//! - Iterative everywhere: `/Pages` trees, `/Prev` chains, `/Parent`
+//!   inheritance walks use explicit loops and visited sets — a million-level
+//!   degenerate tree must not grow the stack.
+//! - Zero-copy where possible: the file is mmap'd; objects borrow from it.
+//! - Bounded memory: object-stream decompression is LRU-cached by bytes.
+//!
+//! This crate is pure Rust (MIT OR Apache-2.0) and knows nothing about
+//! MuPDF; `tinta` falls back to MuPDF for features the engine does not
+//! implement yet (rendering, fonts, images...).
+
+pub mod decompress;
+pub mod error;
+pub mod file;
+pub mod lex;
+pub mod pages;
+pub mod store;
+pub mod xref;
+
+use std::cell::RefCell;
+use std::path::Path;
+
+use error::Result;
+use file::FileData;
+use pages::PageMetrics;
+use store::{StmCache, Store};
+use xref::Xref;
+
+/// An opened PDF document: mmap'd bytes + merged xref + object-stream cache.
+pub struct Doc {
+    data: FileData,
+    xref: Xref,
+    cache: RefCell<StmCache>,
+}
+
+impl Doc {
+    /// Open a PDF: `startxref` + xref chain + `/Count`. Nothing else.
+    pub fn open(path: &Path) -> Result<Self> {
+        let data = FileData::open(path)?;
+        let bytes = data.as_slice();
+        let sx = file::find_startxref(bytes)?;
+        let xref = Xref::load(bytes, sx)?;
+        Ok(Self {
+            data,
+            xref,
+            cache: RefCell::new(StmCache::new(32 * 1024 * 1024)),
+        })
+    }
+
+    /// Borrowable object-store view.
+    pub fn store(&self) -> Store<'_> {
+        Store::new(self.data.as_slice(), &self.xref, &self.cache)
+    }
+
+    /// Total page count (O(1): root `/Pages` `/Count`).
+    pub fn page_count(&self) -> Result<u64> {
+        let store = self.store();
+        pages::page_count(&store)
+    }
+
+    /// Object number of page `idx` (iterative descent).
+    pub fn page_obj(&self, idx: u64) -> Result<u32> {
+        let store = self.store();
+        pages::page_obj(&store, idx)
+    }
+
+    /// Page geometry in points with `/Rotate` applied (iterative).
+    pub fn page_metrics(&self, idx: u64) -> Result<PageMetrics> {
+        let store = self.store();
+        pages::page_metrics(&store, idx)
+    }
+
+    /// Object at `num`, for callers that need raw objects.
+    pub fn get_object(&self, num: u32) -> Result<Option<lex::Val<'_>>> {
+        let store = self.store();
+        store.get(num)
+    }
+}
+
+/// Convenience: open + page count in one call, mapping errors to a string.
+pub fn open_page_count(path: &Path) -> std::result::Result<u64, String> {
+    Doc::open(path)
+        .and_then(|d| d.page_count())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    // Integration-style tests live in tests/engine.rs.
+    use crate::error::Error;
+
+    #[test]
+    fn error_display() {
+        let e = Error("boom".into());
+        assert_eq!(e.to_string(), "tinta-engine: boom");
+    }
+}
