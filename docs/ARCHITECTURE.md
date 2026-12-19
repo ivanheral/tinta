@@ -70,3 +70,26 @@ rendered at physical resolution → crisp on HiDPI/Retina/4K.
   gets `Context`) from `ui()` (painting, gets root `&mut Ui`); panels take
   the `Ui`, not the context; wheel zoom is `InputState::zoom_delta()`
   (multiplicative), not a raw scroll field.
+
+## Phase 1: `tinta-engine` (own lazy parser, crate `engine/`)
+
+MuPDF's page-tree walk is **recursive** (`pdf_load_page_tree_imp` in
+`pdf-page.c`): a `/Pages` tree a million levels deep (the arena monster
+`infinito`) stack-overflows it (SIGABRT) before a single page renders.
+Phase 1 adds `tinta-engine` — a pure-Rust (MIT OR Apache-2.0) parser that
+answers structural questions without MuPDF:
+
+- `Doc::open` is O(1): mmap → `startxref` → xref (classic table or
+  `/W`-decoded xref stream, `/Prev` chains with cycle guard) → LRU
+  object-stream cache (32 MiB budget).
+- `page_count` reads the root `/Count` (O(1)); `page_obj` descends
+  `/Kids` accumulating counts — **iterative**, step-capped against
+  malformed/cyclic trees. `page_metrics` resolves `/MediaBox`∩`/CropBox`,
+  `/UserUnit`, `/Rotate` by walking `/Parent` with a visited set.
+- `PdfDoc` keeps the engine as an `Option`: on any engine error every call
+  falls back to MuPDF exactly as before. Rendering stays with MuPDF until
+  the engine's own rasterizer lands (Phase 2+); `infinito` page *content*
+  still needs it, but open/count/size no longer crash or hang.
+- mimalloc is the global allocator in release builds (gated off for
+  debug/test: mupdf-sys forces the release CRT, mimalloc-sys follows the
+  cargo profile — mixing them fails the MSVC link, LNK2038).

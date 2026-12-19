@@ -42,3 +42,17 @@
   reporting, no network access at runtime. The only network use in the whole
   project is the dev/CI script that downloads PDFium binaries (removed with
   the MuPDF migration — nothing in the project touches the network now).
+
+## ADR-0006: Hybrid engine — `tinta-engine` (structural) + MuPDF (rendering)
+
+- **Decision:** a pure-Rust parser crate (`engine/`, MIT OR Apache-2.0)
+  owns xref/ObjStm/page-tree/metrics; MuPDF keeps pixel rendering until the
+  engine's rasterizer replaces it. The crate boundary keeps the pure core
+  licensable independently if MuPDF is ever dropped wholesale.
+- **Why:** MuPDF recurses through `/Pages` (stack overflow on degenerate
+  trees) and re-parses everything eagerly; the arena's structural monsters
+  need O(1) open and iterative navigation regardless of render speed.
+- **Rejected:** patching MuPDF's page loader (upstream divergence, still
+  recursive by design); pure-Rust rendering in Phase 1 (rasterizer +
+  transparency + PostScript shading are Phases 2–5 — the engine ships
+  structural answers first, falls back to MuPDF for everything else).

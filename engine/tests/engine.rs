@@ -372,3 +372,30 @@ fn indirect_length() {
     assert_eq!(len, Some(5));
     assert_eq!(data, b"hello");
 }
+
+/// The real arena monster `infinito` (1M-level degenerate page tree, xref
+/// stream + object streams): open must be O(1), navigation iterative and
+/// fast, metrics finite. Skipped when the file is not generated locally.
+#[test]
+fn arena_infinito() {
+    let path = std::path::Path::new("D:/projects/PUBLIC/pdf-arena/out/singularidad_infinito.pdf");
+    if !path.exists() {
+        eprintln!("singularidad_infinito.pdf not present — skipping");
+        return;
+    }
+    let t = Instant::now();
+    let doc = Doc::open(path).unwrap();
+    let open = t.elapsed();
+    assert_eq!(doc.page_count().unwrap(), 1_000_000);
+    for idx in [0u64, 1, 499_999, 999_999] {
+        let t = Instant::now();
+        let pn = doc.page_obj(idx).unwrap();
+        let m = doc.page_metrics(idx).unwrap();
+        let el = t.elapsed();
+        assert!(el.as_secs_f64() < 2.0, "page {idx} took {el:?}");
+        assert!(m.w_pt.is_finite() && m.h_pt.is_finite() && m.w_pt > 0.0 && m.h_pt > 0.0);
+        let _ = pn;
+    }
+    println!("infinito: open {open:?}, 4 navigations ok");
+    assert!(open.as_secs_f64() < 5.0, "open too slow: {open:?}");
+}
