@@ -50,3 +50,20 @@ pass). Known tinta limitation: extreme zoom transforms reach MuPDF unclamped.
 - The `--arena` mode is tinta's own adapter for the arena protocol (JSON
   events + PPM P6), documented in the README; the arena registers tinta via
   `cargo install --git --tag v0.2.0` (no separate adapter code).
+
+## Resultados automáticos (bench_arena.py)
+
+<!-- BENCH:AUTO:INICIO -->
+
+| monstruo | sesión | páginas | estado | tinta | RSS | CPU | MAE vs ref | meta |
+|---|---|---|---|---|---|---|---|---|
+| fractal | portada | 1 | TIMEOUT | 300.015 s | 41 MB | 292.06 s | - | ✗ ✗ |
+| babel | portada | 1 | TIMEOUT | 300.026 s | 15 MB | 293.84 s | - | ✗ ✓ |
+| oraculo | portada | 1 | OK | 38.010 s | 20 MB | 37.52 s | 3.608 (max 255) | ✗ ✓ |
+| firmamento | portada | 1 | OK | 114.645 s | 24 MB | 111.64 s | 14.926 (max 255) | ✗ |
+| guiones | portada | 1 | OK | 0.451 s | 14 MB | 0.44 s | 52.28 (max 233) | ✗ |
+| ovillo | portada | 1 | OK | 235.652 s | 53 MB | 230.88 s | 7.127 (max 202) | ✗ |
+
+<!-- BENCH:AUTO:FIN -->
+
+lado 1000 px, límite 300 s, semilla 860008013.

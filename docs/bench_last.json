@@ -1,0 +1,45 @@
+{
+ "timestamp": "2026-12-19T23:10:41+0100",
+ "git": "fa7205e",
+ "lado": 1000,
+ "limite": 300,
+ "semilla": 860008013,
+ "resultados": {
+  "fractal/portada/1": {
+   "estado": "limite",
+   "real": 300.015,
+   "rss": 43499520,
+   "cpu": 292.062
+  },
+  "babel/portada/1": {
+   "estado": "limite",
+   "real": 300.026,
+   "rss": 16007168,
+   "cpu": 293.844
+  },
+  "oraculo/portada/1": {
+   "estado": "ok",
+   "real": 38.102,
+   "rss": 21168128,
+   "cpu": 37.516
+  },
+  "firmamento/portada/1": {
+   "estado": "ok",
+   "real": 114.751,
+   "rss": 25190400,
+   "cpu": 111.641
+  },
+  "guiones/portada/1": {
+   "estado": "ok",
+   "real": 0.597,
+   "rss": 14856192,
+   "cpu": 0.438
+  },
+  "ovillo/portada/1": {
+   "estado": "ok",
+   "real": 235.766,
+   "rss": 55668736,
+   "cpu": 230.875
+  }
+ }
+}

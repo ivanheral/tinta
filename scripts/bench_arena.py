@@ -326,7 +326,7 @@ def main():
         if sesion == "portada":
             propios[pdf] = r
         mae = None
-        ref_ppm = os.path.join(prefijos, f"referencia_{pdf}.ppm")
+        ref_ppm = os.path.join(prefijos, f"referencia_{pdf}_p{pags[0]}.ppm")
         propio_ppm = os.path.join(prefijos, f"tinta_{pdf}_p{pags[0]}.ppm")
         if os.path.exists(ref_ppm) and os.path.exists(propio_ppm):
             mae = mae_ref(propio_ppm, ref_ppm)
@@ -345,7 +345,6 @@ def main():
     # Tabla comparativa contra la ronda publicada (solo portadas).
     pub = published(args.pdf_arena)
     print(f"\n{'':12}" + "".join(f"{m:>12}" for m in PDFS if not args.todos or m in monstruos))
-    propios = {r["pdf"]: r for (pdf, sesion, _), r in nuevos.items() if sesion == "portada"}
     for l in ("tinta", *REFERENCIA):
         fila = propios if l == "tinta" else pub.get(l, {})
         if not fila and l != "tinta":
