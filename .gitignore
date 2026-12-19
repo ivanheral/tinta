@@ -10,5 +10,5 @@ third_party/
 .kiro/
 .tabnine/
 CLAUDE.md
-skills-lock.json__pycache__/
+__pycache__/
 skills-lock.json
