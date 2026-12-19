@@ -11,3 +11,4 @@ third_party/
 .tabnine/
 CLAUDE.md
 skills-lock.json__pycache__/
+skills-lock.json
