@@ -53,6 +53,34 @@ fn fz_bounds(q: &Quad) -> (f32, f32, f32, f32) {
     )
 }
 
+/// Sanity bounds for rendered device dimensions. The arena protocol caps the
+/// requested side at 16384 px and the UI caps texture width far below that;
+/// a transform implying anything larger is absurd (babel's x10^20 zoom made
+/// MuPDF try to malloc ~4.5 PB) and must be refused before the renderer
+/// touches it.
+const MAX_RENDER_SIDE: f64 = (1 << 20) as f64;
+const MAX_RENDER_PIXELS: f64 = (1 << 28) as f64;
+
+/// Validate page bounds + scale in f64 before handing a render to MuPDF.
+/// Returns the expected device size in pixels, or an error when the numbers
+/// are not finite/positive or the implied buffer is absurd.
+fn expected_device_size(w_pt: f64, h_pt: f64, scale: f64) -> Result<(f64, f64), anyhow::Error> {
+    if !w_pt.is_finite() || !h_pt.is_finite() || w_pt <= 0.0 || h_pt <= 0.0 {
+        bail!("page bounds are not positive finite numbers");
+    }
+    if !scale.is_finite() || scale <= 0.0 {
+        bail!("scale must be a positive finite number");
+    }
+    let (w, h) = (w_pt * scale, h_pt * scale);
+    if !w.is_finite() || !h.is_finite() || w > MAX_RENDER_SIDE || h > MAX_RENDER_SIDE {
+        bail!("rendered size {w:.3}x{h:.3} px exceeds the {MAX_RENDER_SIDE:.0} px per-side cap");
+    }
+    if w * h > MAX_RENDER_PIXELS {
+        bail!("rendered size {w:.3}x{h:.3} px exceeds the {MAX_RENDER_PIXELS:.0} px total cap");
+    }
+    Ok((w, h))
+}
+
 /// Case-fold one char to a single lowercase char (1:1 index alignment).
 fn fold(c: char) -> char {
     c.to_lowercase().next().unwrap_or(c)
@@ -135,7 +163,7 @@ impl PdfDoc {
         let b = page.bounds()?;
         let w_pt = (b.x1 - b.x0).max(1.0);
         let scale = target_width_px as f32 / w_pt;
-        self.render_pixmap(&page, scale, index)
+        self.render_pixmap(&page, scale, index, true)
     }
 
     /// Render a page to RGBA8 pixels at an arbitrary scale (1.0 = page points
@@ -145,15 +173,56 @@ impl PdfDoc {
             bail!("scale must be positive");
         }
         let page = self.page(index)?;
-        self.render_pixmap(&page, scale, index)
+        self.render_pixmap(&page, scale, index, true)
     }
 
-    fn render_pixmap(&self, page: &Page, scale: f32, index: usize) -> Result<(Vec<u8>, u32, u32)> {
+    /// Render a page as opaque RGB8 (no alpha channel) at an arbitrary scale.
+    /// Returns (samples, width, height, stride, components). The arena uses
+    /// this: its PPM output drops alpha anyway, and skipping the alpha
+    /// channel saves MuPDF's per-pixel blending.
+    pub fn render_rgb_scale(
+        &self,
+        index: usize,
+        scale: f32,
+    ) -> Result<(Vec<u8>, u32, u32, usize, u8)> {
+        if !scale.is_finite() || scale <= 0.0 {
+            bail!("scale must be positive");
+        }
+        let page = self.page(index)?;
+        let b = page.bounds()?;
+        expected_device_size((b.x1 - b.x0) as f64, (b.y1 - b.y0) as f64, scale as f64)?;
         let pm = page
             .to_pixmap(
                 &Matrix::new_scale(scale, scale),
                 &Colorspace::device_rgb(),
-                true,
+                false,
+                false,
+            )
+            .with_context(|| format!("failed to render page {}", index + 1))?;
+        let (w, h) = (pm.width(), pm.height());
+        if w == 0 || h == 0 {
+            bail!("renderer produced an empty bitmap for page {}", index + 1);
+        }
+        Ok((pm.samples().to_vec(), w, h, pm.stride() as usize, pm.n()))
+    }
+
+    fn render_pixmap(
+        &self,
+        page: &Page,
+        scale: f32,
+        index: usize,
+        alpha: bool,
+    ) -> Result<(Vec<u8>, u32, u32)> {
+        if !scale.is_finite() || scale <= 0.0 {
+            bail!("scale must be positive");
+        }
+        let b = page.bounds()?;
+        expected_device_size((b.x1 - b.x0) as f64, (b.y1 - b.y0) as f64, scale as f64)?;
+        let pm = page
+            .to_pixmap(
+                &Matrix::new_scale(scale, scale),
+                &Colorspace::device_rgb(),
+                alpha,
                 false,
             )
             .with_context(|| format!("failed to render page {}", index + 1))?;
@@ -289,5 +358,49 @@ impl PdfDoc {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expected_device_size;
+
+    #[test]
+    fn accepts_normal_sizes() {
+        // US Letter at scale 1.0 -> 612x792, well within caps.
+        let (w, h) = expected_device_size(612.0, 792.0, 1.0).expect("sane");
+        assert!((w - 612.0).abs() < 1e-6);
+        assert!((h - 792.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rejects_zero_and_negative() {
+        assert!(expected_device_size(0.0, 792.0, 1.0).is_err());
+        assert!(expected_device_size(612.0, -1.0, 1.0).is_err());
+        assert!(expected_device_size(612.0, 792.0, 0.0).is_err());
+        assert!(expected_device_size(612.0, 792.0, -2.0).is_err());
+    }
+
+    #[test]
+    fn rejects_non_finite() {
+        assert!(expected_device_size(f64::NAN, 792.0, 1.0).is_err());
+        assert!(expected_device_size(612.0, f64::INFINITY, 1.0).is_err());
+        assert!(expected_device_size(612.0, 792.0, f64::NAN).is_err());
+        assert!(expected_device_size(612.0, 792.0, f64::INFINITY).is_err());
+    }
+
+    #[test]
+    fn rejects_absurd_babel_zoom() {
+        // babel zoom x10^20: 612pt * 1e20 overflows the per-side cap.
+        assert!(expected_device_size(612.0, 792.0, 1e20).is_err());
+        // abismo UserUnit page: 1.08e9 pt at scale 1 already exceeds a side.
+        assert!(expected_device_size(1.08e9, 1.08e9, 1.0).is_err());
+    }
+
+    #[test]
+    fn rejects_total_pixel_overflow() {
+        // Both sides under the per-side cap (512000 <= 2^20) but the product
+        // (2.6e11) exceeds MAX_RENDER_PIXELS (2^28).
+        assert!(expected_device_size(1000.0, 1000.0, 512.0).is_err());
     }
 }
