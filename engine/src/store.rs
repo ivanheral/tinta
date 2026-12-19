@@ -15,6 +15,10 @@ const MAX_REF_DEPTH: u32 = 32;
 
 struct CachedStm {
     data: Vec<u8>,
+    /// `/First`: byte offset where the object region starts. Pair offsets in
+    /// the header are relative to it (ISO 32000-1 7.5.7 example; MuPDF adds
+    /// `/First` to the pair offset — pdf-xref.c `offset = first + ofsbuf[i]`).
+    first: usize,
     /// (object number, offset within `data`) pairs from the stream header.
     index: Vec<(u32, u32)>,
     last_used: Cell<u64>,
@@ -97,11 +101,14 @@ impl<'a> Store<'a> {
             Entry::InStm { stm, idx } => {
                 // Objects inside an object stream live in the cached buffer;
                 // hand back an owned copy so the value outlives the borrow.
+                // `idx` is the object's POSITION in the stream (ISO 32000-1
+                // 7.5.7, type-2 entry), i.e. the index of its header pair —
+                // not its object number.
                 let blob = self.load_stm(stm, depth)?;
-                let Some(pos) = blob.index.iter().find(|(n, _)| *n == idx).map(|(_, o)| *o) else {
+                let Some(&(_, off)) = blob.index.get(idx as usize) else {
                     return Ok(None);
                 };
-                let pos = pos as usize;
+                let pos = blob.first + off as usize;
                 if pos >= blob.data.len() {
                     return Ok(None);
                 }
@@ -136,6 +143,10 @@ impl<'a> Store<'a> {
         };
         let dict: Dict = dict.clone();
         let n = dict.get_int(b"N").filter(|n| *n >= 0).unwrap_or(0) as usize;
+        let first = dict
+            .get_int(b"First")
+            .filter(|f| *f >= 0)
+            .unwrap_or(0) as usize;
         let raw = if matches!(dict.get(b"Filter"), Some(Val::Name(name)) if &**name == b"FlateDecode")
         {
             decompress::flate_limited(data, 256 * 1024 * 1024)?
@@ -160,6 +171,7 @@ impl<'a> Store<'a> {
         let clock = self.cache.borrow().clock;
         let blob = Rc::new(CachedStm {
             data: raw,
+            first,
             index,
             last_used: Cell::new(clock),
         });
@@ -235,6 +247,7 @@ mod tests {
     fn stm(data: Vec<u8>, index: Vec<(u32, u32)>) -> Rc<CachedStm> {
         Rc::new(CachedStm {
             data,
+            first: 0,
             index,
             last_used: Cell::new(0),
         })

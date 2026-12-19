@@ -47,7 +47,10 @@ impl Doc {
         Ok(Self {
             data,
             xref,
-            cache: RefCell::new(StmCache::new(32 * 1024 * 1024)),
+            // 64 MiB: arena object streams run ~20 MiB decompressed (small
+            // tree nodes share streams with ~10 KiB fractal content); a
+            // smaller budget thrashes on every level of a deep descent.
+            cache: RefCell::new(StmCache::new(64 * 1024 * 1024)),
         })
     }
 
