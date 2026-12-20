@@ -10,7 +10,7 @@
 //! Everything stays tolerant: malformed content is skipped, never fatal
 //! (PDF viewers must degrade, not crash).
 
-use super::{render, FillRule, Point, SubPath};
+use super::{render_region, FillRule, Point, SubPath};
 use crate::error::Result;
 use crate::lex::{Parser, Val};
 
@@ -527,8 +527,10 @@ impl Interp {
     /// full renders + bbox-limited intersection — cebolla's shrinking circles
     /// make later clips cheap; no clip path is ever re-rendered per paint).
     fn push_clip(&mut self, device: &[SubPath], rule: FillRule) {
-        let mask = render(device, self.width, self.height, rule);
         let new_region = self.clip_region(device);
+        // Render the mask only inside the new clip's bbox — painting outside
+        // it is invisible, so cebolla's shrinking circles stay cheap.
+        let mask = render_region(device, self.width, self.height, rule, Some(new_region));
         let region = match self.clip_bbox {
             Some(a) => (
                 a.0.max(new_region.0),
@@ -567,7 +569,9 @@ impl Interp {
         self.clip_bbox = Some(region);
     }
 
-    /// Intersect a coverage buffer with the accumulated clip mask.
+    /// Intersect a coverage buffer with the accumulated clip mask. `cov`
+    /// arrives already bounded to the clip region (render_region), so only
+    /// the region needs the AND — everything outside is already zero.
     fn apply_clips(&self, cov: &[u8]) -> Vec<u8> {
         let Some(mask) = self.clip_mask.as_ref() else {
             return cov.to_vec();
@@ -576,21 +580,15 @@ impl Interp {
         let (rx0, ry0, rx1, ry1) =
             self.clip_bbox
                 .unwrap_or((0.0, 0.0, self.width as f64, self.height as f64));
-        let x0 = rx0 as usize;
-        let y0 = ry0 as usize;
+        let x0 = (rx0 as usize).min(self.width as usize);
+        let y0 = (ry0 as usize).min(self.height as usize);
         let x1 = (rx1 as usize).min(self.width as usize);
         let y1 = (ry1 as usize).min(self.height as usize);
-        for y in 0..self.height as usize {
+        for y in y0..y1 {
             let base = y * self.width as usize;
-            let row = &mut out[base..base + self.width as usize];
-            if y < y0 || y >= y1 {
-                row.fill(0);
-            } else {
-                row[..x0].fill(0);
-                row[x1..].fill(0);
-                for x in x0..x1 {
-                    row[x] = ((row[x] as u32 * mask[base + x] as u32) / 255) as u8;
-                }
+            for x in x0..x1 {
+                let i = base + x;
+                out[i] = ((out[i] as u32 * mask[i] as u32) / 255) as u8;
             }
         }
         out
@@ -629,23 +627,32 @@ impl Interp {
         }
         match mode {
             PaintMode::Fill(rule) => {
-                let cov = render(&device, self.width, self.height, rule);
+                // Paint only inside the active clip region — outside it is
+                // masked away, so cebolla's full-page fills stay O(bbox).
+                let cov = render_region(&device, self.width, self.height, rule, self.clip_bbox);
                 let cov = self.apply_clips(cov.coverage());
                 self.composite(out, &cov, self.gs.fill.rgb());
             }
             PaintMode::Stroke => {
                 let stroked = self.stroke_polys(&device);
-                let cov = render(&stroked, self.width, self.height, FillRule::Nonzero);
+                let cov =
+                    render_region(&stroked, self.width, self.height, FillRule::Nonzero, self.clip_bbox);
                 let cov = self.apply_clips(cov.coverage());
                 let cov = self.apply_dash_duty(&cov);
                 self.composite(out, &cov, self.gs.stroke.rgb());
             }
             PaintMode::FillStroke(rule) => {
-                let cov = render(&device, self.width, self.height, rule);
+                let cov = render_region(&device, self.width, self.height, rule, self.clip_bbox);
                 let cov = self.apply_clips(cov.coverage());
                 self.composite(out, &cov, self.gs.fill.rgb());
                 let stroked = self.stroke_polys(&device);
-                let cov = render(&stroked, self.width, self.height, FillRule::Nonzero);
+                let cov = render_region(
+                    &stroked,
+                    self.width,
+                    self.height,
+                    FillRule::Nonzero,
+                    self.clip_bbox,
+                );
                 let cov = self.apply_clips(cov.coverage());
                 let cov = self.apply_dash_duty(&cov);
                 self.composite(out, &cov, self.gs.stroke.rgb());
@@ -699,13 +706,24 @@ impl Interp {
     }
 
     fn composite(&self, out: &mut Rgb, cov: &[u8], rgb: [u8; 3]) {
-        for y in 0..self.height {
-            for x in 0..self.width {
+        // `cov` is bounded to the active clip region (render_region), so the
+        // blend loop only walks that region — outside it coverage is zero.
+        let (x0, y0, x1, y1) = match self.clip_bbox {
+            Some((a, b, c, d)) => (
+                (a as usize).min(self.width as usize),
+                (b as usize).min(self.height as usize),
+                (c as usize).min(self.width as usize),
+                (d as usize).min(self.height as usize),
+            ),
+            None => (0, 0, self.width as usize, self.height as usize),
+        };
+        for y in y0..y1 {
+            for x in x0..x1 {
                 let c = cov[y as usize * self.width as usize + x as usize];
                 if c == 0 {
                     continue;
                 }
-                out.blend(x, y, rgb, c as f64 / 255.0);
+                out.blend(x as u32, y as u32, rgb, c as f64 / 255.0);
             }
         }
     }
@@ -891,9 +909,13 @@ mod tests {
     fn subpixel_dash_renders_duty_tone() {
         // Pattern period 0.001 user units << 1 px: the stroke band comes out
         // at the duty tone (0.0006/0.001 = 0.6 red over white), not solid.
-        // Line y=5, width 1 → band [4.5, 5.5) paints row 4 (center 4.5).
-        let img = run("1 0 0 RG [0.0006 0.0004] 0 d 1 w 0 5 m 20 5 l S", 20, 10);
-        let [r, g, b] = img.pixel(10, 4);
+        // Line y=5.5, width 1 → band [5, 6) fills row 5 exactly.
+        let img = run(
+            "1 0 0 RG [0.0006 0.0004] 0 d 1 w 0 5.5 m 20 5.5 l S",
+            20,
+            10,
+        );
+        let [r, g, b] = img.pixel(10, 5);
         assert!(r > 240, "red channel stays high, got {r}");
         assert!((95..115).contains(&g), "green ≈ 255*0.4, got {g}");
         assert!((95..115).contains(&b), "blue ≈ 255*0.4, got {b}");
@@ -912,7 +934,7 @@ mod tests {
     fn coarse_dash_stays_solid_v1() {
         // Period 4 px >= 1 px: v1 paints solid (dash subdivision is a later
         // increment) — the pixel under the line is fully red.
-        let img = run("1 0 0 RG [2 2] 0 d 1 w 0 5 m 20 5 l S", 20, 10);
-        assert_eq!(img.pixel(10, 4), [255, 0, 0]);
+        let img = run("1 0 0 RG [2 2] 0 d 1 w 0 5.5 m 20 5.5 l S", 20, 10);
+        assert_eq!(img.pixel(10, 5), [255, 0, 0]);
     }
 }

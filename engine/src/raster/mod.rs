@@ -75,15 +75,44 @@ impl Raster {
     }
 }
 
-/// Rasterize subpaths into a coverage buffer.
+/// Vertical supersampling per pixel row (v1 area-ish AA): each row is
+/// scanned at SAMPLES sub-scanlines and the per-pixel coverage is the mean
+/// of the samples (horizontal span coverage stays exact). SAMPLES=4 gives
+/// 25% vertical granularity — enough to kill the stair-step error that made
+/// dense weaves (ovillo) drift far from reference renders.
+const SAMPLES: usize = 4;
+
+/// Rasterize subpaths into a coverage buffer (full page).
 pub fn render(sp: &[SubPath], width: u32, height: u32, rule: FillRule) -> Raster {
+    render_region(sp, width, height, rule, None)
+}
+
+/// Bounded render: pixels outside `bounds` (device space) stay 0. Painting
+/// outside the active clip is invisible, so cebolla-style content (full-page
+/// fills under tiny shrinking clips) costs O(bbox) instead of O(page).
+pub fn render_region(
+    sp: &[SubPath],
+    width: u32,
+    height: u32,
+    rule: FillRule,
+    bounds: Option<(f64, f64, f64, f64)>,
+) -> Raster {
     let mut out = Raster::new(width, height);
     if width == 0 || height == 0 {
         return out;
     }
-    let h = height as f64;
+    let (dx0, dy0, dx1, dy1) = bounds.unwrap_or((0.0, 0.0, width as f64, height as f64));
+    let dx0 = dx0.max(0.0);
+    let dy0 = dy0.max(0.0);
+    let dx1 = dx1.min(width as f64);
+    let dy1 = dy1.min(height as f64);
+    if dx1 <= dx0 || dy1 <= dy0 {
+        return out;
+    }
+    let row0 = (dy0.floor() as i64).max(0) as u32;
+    let row1 = (dy1.ceil() as i64).min(height as i64) as u32;
 
-    // Collect edges, dropping anything fully outside the viewport rows.
+    // Collect edges, dropping anything outside the bounded rows.
     let mut edges: Vec<Edge> = Vec::new();
     for sub in sp {
         let n = sub.pts.len();
@@ -94,7 +123,7 @@ pub fn render(sp: &[SubPath], width: u32, height: u32, rule: FillRule) -> Raster
             push_edge(&mut edges, sub.pts[i], sub.pts[i + 1]);
         }
     }
-    edges.retain(|e| e.ymax > 0.0 && e.ymin < h);
+    edges.retain(|e| e.ymax > dy0 && e.ymin < dy1);
     if edges.is_empty() {
         return out;
     }
@@ -108,51 +137,60 @@ pub fn render(sp: &[SubPath], width: u32, height: u32, rule: FillRule) -> Raster
     let mut active: Vec<Edge> = Vec::new();
     let mut idx = 0;
     let mut crossings: Vec<(f64, i32)> = Vec::new();
-    for row in 0..height {
-        let yc = row as f64 + 0.5;
-        while idx < edges.len() && edges[idx].ymin <= yc {
-            active.push(edges[idx]);
-            idx += 1;
-        }
-        active.retain(|e| e.ymax > yc);
-        if active.is_empty() {
-            continue;
-        }
-        crossings.clear();
-        for e in &active {
-            // Half-open [ymin, ymax): horizontal edges never straddle.
-            if yc >= e.ymin && yc < e.ymax {
-                let t = (yc - e.ymin) / (e.ymax - e.ymin);
-                crossings.push((e.x0 + t * (e.x1 - e.x0), e.dir));
+    let mut rowcov = vec![0.0f32; width as usize];
+    for row in row0..row1 {
+        rowcov.fill(0.0);
+        for k in 0..SAMPLES {
+            let yc = row as f64 + (k as f64 + 0.5) / SAMPLES as f64;
+            while idx < edges.len() && edges[idx].ymin <= yc {
+                active.push(edges[idx]);
+                idx += 1;
             }
-        }
-        if crossings.is_empty() {
-            continue;
-        }
-        crossings.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        // Sweep spans; accumulate exact horizontal overlap per pixel.
-        let mut winding: i32 = 0;
-        let mut span_start: Option<f64> = None;
-        let mut first = true;
-        for &(x, dir) in &crossings {
-            if first {
-                first = false;
-                span_start = Some(x);
-                winding = dir;
+            active.retain(|e| e.ymax > yc);
+            if active.is_empty() {
                 continue;
             }
-            // Span [prev_x, x) with the winding accumulated so far.
-            let inside = match rule {
-                FillRule::Nonzero => winding != 0,
-                FillRule::EvenOdd => winding % 2 != 0,
-            };
-            if let Some(xs) = span_start.take() {
-                if inside {
-                    accumulate_span(&mut out, xs, x, row);
+            crossings.clear();
+            for e in &active {
+                // Half-open [ymin, ymax): horizontal edges never straddle.
+                if yc >= e.ymin && yc < e.ymax {
+                    let t = (yc - e.ymin) / (e.ymax - e.ymin);
+                    crossings.push((e.x0 + t * (e.x1 - e.x0), e.dir));
                 }
             }
-            winding += dir;
-            span_start = Some(x);
+            if crossings.is_empty() {
+                continue;
+            }
+            crossings.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            // Sweep spans; accumulate exact horizontal overlap per pixel.
+            let mut winding: i32 = 0;
+            let mut span_start: Option<f64> = None;
+            let mut first = true;
+            for &(x, dir) in &crossings {
+                if first {
+                    first = false;
+                    span_start = Some(x);
+                    winding = dir;
+                    continue;
+                }
+                // Span [prev_x, x) with the winding accumulated so far.
+                let inside = match rule {
+                    FillRule::Nonzero => winding != 0,
+                    FillRule::EvenOdd => winding % 2 != 0,
+                };
+                if let Some(xs) = span_start.take() {
+                    if inside {
+                        accumulate_span(&mut rowcov, xs, x, dx0, dx1);
+                    }
+                }
+                winding += dir;
+                span_start = Some(x);
+            }
+        }
+        // Quantize the row mean (samples already carry the 1/SAMPLES weight).
+        let base = row as usize * out.width as usize;
+        for x in 0..width as usize {
+            out.cov[base + x] = (rowcov[x] * 255.0 / SAMPLES as f32).round().min(255.0) as u8;
         }
     }
     out
@@ -176,27 +214,24 @@ fn push_edge(edges: &mut Vec<Edge>, a: Point, b: Point) {
     });
 }
 
-/// Exact horizontal coverage of span [xs, xe) on `row`: each pixel gets the
-/// fraction of its column the span covers (max across spans).
-fn accumulate_span(out: &mut Raster, xs: f64, xe: f64, row: u32) {
-    let x_start = xs.max(0.0);
-    let x_end = xe.min(out.width as f64);
+/// Exact horizontal coverage of span [xs, xe) into the row buffer, clamped
+/// to the device x bounds [xlo, xhi): spans within one sub-scanline are
+/// disjoint, so plain accumulation is exact; the 1/SAMPLES mean is applied
+/// at quantization.
+fn accumulate_span(rowcov: &mut [f32], xs: f64, xe: f64, xlo: f64, xhi: f64) {
+    let x_start = xs.max(xlo);
+    let x_end = xe.min(xhi);
     if x_end <= x_start {
         return;
     }
-    let px0 = (x_start.floor() as i64).max(0) as u32;
-    let px1 = (x_end.ceil() as i64).min(out.width as i64) as u32;
+    let px0 = (x_start.floor() as i64).max(0) as usize;
+    let px1 = (x_end.ceil() as i64).min(rowcov.len() as i64) as usize;
     for px in px0..px1 {
         let overlap = (xe.min(px as f64 + 1.0)) - (xs.max(px as f64));
         if overlap <= 0.0 {
             continue;
         }
-        let byte = (overlap * 255.0).round() as u32;
-        let byte = byte.min(255) as u8;
-        let i = row as usize * out.width as usize + px as usize;
-        if byte > out.cov[i] {
-            out.cov[i] = byte;
-        }
+        rowcov[px] += overlap as f32;
     }
 }
 
@@ -236,6 +271,15 @@ mod tests {
         let r = render(&[rect(0.0, 0.0, 0.5, 10.0)], 10, 10, FillRule::Nonzero);
         assert_eq!(r.coverage_at(0, 5), 128); // 0.5*255 rounded
         assert_eq!(r.coverage_at(1, 5), 0);
+    }
+
+    #[test]
+    fn half_pixel_row_gets_vertical_aa() {
+        // Rectangle 0.5 px tall: row 0 gets ~50% vertical coverage (2 of 4
+        // sub-scanlines inside), row 1 none — no stair-step.
+        let r = render(&[rect(0.0, 0.0, 10.0, 0.5)], 10, 10, FillRule::Nonzero);
+        assert_eq!(r.coverage_at(5, 0), 128); // 0.5*255 rounded
+        assert_eq!(r.coverage_at(5, 1), 0);
     }
 
     #[test]

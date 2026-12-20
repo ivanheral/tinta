@@ -244,15 +244,11 @@ impl PdfDoc {
     }
 
     /// Render with the engine's own rasterizer (Phase 3): page content →
-    /// `Interp` in device space → RGB over white. `/Rotate != 0`, exotic
-    /// filters and device-size overflow error out — callers fall back to
-    /// MuPDF.
+    /// `Interp` in device space → RGB over white. Exotic filters and
+    /// device-size overflow error out — callers fall back to MuPDF.
     pub fn render_engine_rgb(&self, index: usize, scale: f64) -> Result<(Vec<u8>, u32, u32)> {
         let engine = self.engine.as_ref().context("engine unavailable")?;
         let m = engine.page_metrics(index as u64)?;
-        if m.rotate != 0 {
-            bail!("/Rotate rendering is MuPDF-only for now");
-        }
         if !(scale.is_finite() && scale > 0.0) {
             bail!("scale must be positive");
         }
@@ -261,15 +257,42 @@ impl PdfDoc {
         if !(s.is_finite() && s > 0.0) {
             bail!("non-finite user→device scale");
         }
-        let w_px = (((x1 - x0) * s).round() as i64).clamp(1, i64::from(u32::MAX)) as u32;
-        let h_px = (((y1 - y0) * s).round() as i64).clamp(1, i64::from(u32::MAX)) as u32;
+        // User→device matrix per /Rotate (clockwise), y flip included:
+        // device_x = a*x + c*y + e, device_y = b*x + d*y + f.
+        let (mat, w_pt, h_pt) = match m.rotate {
+            0 => (
+                [s, 0.0, 0.0, -s, -x0 * s, y1 * s],
+                (x1 - x0) * s,
+                (y1 - y0) * s,
+            ),
+            90 => (
+                [0.0, s, -s, 0.0, y1 * s, -x0 * s],
+                (y1 - y0) * s,
+                (x1 - x0) * s,
+            ),
+            180 => (
+                [-s, 0.0, 0.0, s, x1 * s, -y0 * s],
+                (x1 - x0) * s,
+                (y1 - y0) * s,
+            ),
+            270 => (
+                [0.0, -s, s, 0.0, -y0 * s, x1 * s],
+                (y1 - y0) * s,
+                (x1 - x0) * s,
+            ),
+            r => bail!("unsupported /Rotate {r}"),
+        };
+        let w_px = (w_pt.round() as i64).clamp(1, i64::from(u32::MAX)) as u32;
+        let h_px = (h_pt.round() as i64).clamp(1, i64::from(u32::MAX)) as u32;
         if (w_px as u64) * (h_px as u64) > MAX_ENGINE_RENDER_PX {
             bail!("engine render exceeds the device-pixel budget");
         }
         let content = engine.page_contents(index as u64)?;
-        // Prepend the user→device matrix: y flip + visible-box origin to 0,0.
         // Display prints the exact round-trip decimal — no precision loss.
-        let head = format!("{s} 0 0 {} {} {} cm\n", -s, -x0 * s, y1 * s);
+        let head = format!(
+            "{} {} {} {} {} {} cm\n",
+            mat[0], mat[1], mat[2], mat[3], mat[4], mat[5]
+        );
         let mut stream = head.into_bytes();
         stream.extend_from_slice(&content);
         let img = tinta_engine::raster::interp::Interp::new(w_px, h_px).run(&stream)?;

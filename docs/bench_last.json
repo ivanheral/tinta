@@ -1,45 +1,99 @@
 {
- "timestamp": "2026-12-20T13:47:25+0100",
- "git": "f3740c4",
+ "timestamp": "2026-12-20T14:23:38+0100",
+ "git": "3ad86ea",
  "lado": 1000,
  "limite": 300,
  "semilla": 860008013,
  "resultados": {
   "fractal/portada/1": {
    "estado": "limite",
-   "real": 300.068,
-   "rss": 64176128,
-   "cpu": 290.406
+   "real": 300.033,
+   "rss": 45486080,
+   "cpu": 263.734
+  },
+  "gigapixel/portada/1": {
+   "estado": "ok",
+   "real": 74.809,
+   "rss": 7227392000,
+   "cpu": 48.562
+  },
+  "abismo/portada/1": {
+   "estado": "ok",
+   "real": 27.225,
+   "rss": 1307844608,
+   "cpu": 24.312
+  },
+  "malla/portada/1": {
+   "estado": "ok",
+   "real": 24.646,
+   "rss": 1029791744,
+   "cpu": 21.406
+  },
+  "infinito/portada/1": {
+   "estado": "ok",
+   "real": 1.671,
+   "rss": 789917696,
+   "cpu": 1.0
   },
   "babel/portada/1": {
    "estado": "ok",
-   "real": 0.144,
-   "rss": 19116032,
+   "real": 0.138,
+   "rss": 19210240,
    "cpu": 0.047
   },
   "oraculo/portada/1": {
    "estado": "ok",
-   "real": 60.423,
-   "rss": 23318528,
-   "cpu": 59.062
+   "real": 68.136,
+   "rss": 23150592,
+   "cpu": 61.531
   },
   "firmamento/portada/1": {
-   "estado": "ok",
-   "real": 185.915,
-   "rss": 27197440,
-   "cpu": 178.453
+   "estado": "error",
+   "real": 6.024,
+   "rss": 25542656,
+   "cpu": 4.875
+  },
+  "enigma/portada/1": {
+   "estado": "error",
+   "real": 202.754,
+   "rss": 35667968,
+   "cpu": 177.859
   },
   "guiones/portada/1": {
    "estado": "ok",
-   "real": 0.718,
-   "rss": 17260544,
-   "cpu": 0.641
+   "real": 6.902,
+   "rss": 20467712,
+   "cpu": 5.312
   },
   "ovillo/portada/1": {
+   "estado": "error",
+   "real": 1.181,
+   "rss": 222298112,
+   "cpu": 1.062
+  },
+  "cebolla/portada/1": {
+   "estado": "limite",
+   "real": 300.037,
+   "rss": 171458560,
+   "cpu": 271.812
+  },
+  "infinito/aleatoria/982335": {
+   "estado": "limite",
+   "real": 300.08,
+   "rss": 831983616,
+   "cpu": 286.641
+  },
+  "infinito/honda/999999": {
+   "estado": "limite",
+   "real": 300.056,
+   "rss": 835149824,
+   "cpu": 266.875
+  },
+  "babel/zoom/2": {
    "estado": "ok",
-   "real": 15.675,
-   "rss": 222294016,
-   "cpu": 15.203
+   "real": 0.14,
+   "rss": 19046400,
+   "cpu": 0.031
   }
  }
 }
