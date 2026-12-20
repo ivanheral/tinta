@@ -226,12 +226,12 @@ fn accumulate_span(rowcov: &mut [f32], xs: f64, xe: f64, xlo: f64, xhi: f64) {
     }
     let px0 = (x_start.floor() as i64).max(0) as usize;
     let px1 = (x_end.ceil() as i64).min(rowcov.len() as i64) as usize;
-    for px in px0..px1 {
+    for (i, slot) in rowcov[px0..px1].iter_mut().enumerate() {
+        let px = px0 + i;
         let overlap = (xe.min(px as f64 + 1.0)) - (xs.max(px as f64));
-        if overlap <= 0.0 {
-            continue;
+        if overlap > 0.0 {
+            *slot += overlap as f32;
         }
-        rowcov[px] += overlap as f32;
     }
 }
 

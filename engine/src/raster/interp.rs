@@ -635,8 +635,13 @@ impl Interp {
             }
             PaintMode::Stroke => {
                 let stroked = self.stroke_polys(&device);
-                let cov =
-                    render_region(&stroked, self.width, self.height, FillRule::Nonzero, self.clip_bbox);
+                let cov = render_region(
+                    &stroked,
+                    self.width,
+                    self.height,
+                    FillRule::Nonzero,
+                    self.clip_bbox,
+                );
                 let cov = self.apply_clips(cov.coverage());
                 let cov = self.apply_dash_duty(&cov);
                 self.composite(out, &cov, self.gs.stroke.rgb());
@@ -719,7 +724,7 @@ impl Interp {
         };
         for y in y0..y1 {
             for x in x0..x1 {
-                let c = cov[y as usize * self.width as usize + x as usize];
+                let c = cov[y * self.width as usize + x];
                 if c == 0 {
                     continue;
                 }
