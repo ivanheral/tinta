@@ -18,6 +18,12 @@ pub struct PageMetrics {
     pub w_pt: f64,
     pub h_pt: f64,
     pub rotate: i64,
+    /// Visible box (CropBox ∩ MediaBox) in *user units* (pre-/UserUnit):
+    /// `[x0, y0, x1, y1]`. Renderers map user space to device space from
+    /// this box plus `user_unit`.
+    pub box_user: [f64; 4],
+    /// `/UserUnit` (1.0 when absent).
+    pub user_unit: f64,
 }
 
 /// Resolve `/Root` -> catalog -> `/Pages` reference.
@@ -201,5 +207,7 @@ pub fn page_metrics(store: &Store, idx: u64) -> Result<PageMetrics> {
         w_pt: w,
         h_pt: h,
         rotate,
+        box_user: [x0, y0, x1, y1],
+        user_unit: uu,
     })
 }

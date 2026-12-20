@@ -17,6 +17,23 @@ use crate::outline::{flatten, OutlineItem, OutlineNode};
 
 /// Cap on search hits collected per page.
 const MAX_HITS: usize = 5000;
+/// Device-pixel budget for engine renders (~8000×8000). The arena protocol
+/// caps sides at 16384; oversized fits fall back to MuPDF.
+const MAX_ENGINE_RENDER_PX: u64 = 64_000_000;
+/// Documents with more pages than this go engine-first in the arena path:
+/// MuPDF's recursive page-tree walk stack-overflows on degenerate trees
+/// (the `infinito` monster), and a crash cannot be caught for fallback.
+const ARENA_ENGINE_FIRST_PAGES: u64 = 10_000;
+
+/// Content operators the v1 interpreter does not paint (shadings, inline
+/// images, text, transparency groups, XObjects). A page using any of them
+/// renders better through MuPDF. Naive substring scan: false positives only
+/// push toward the safer MuPDF-first path.
+fn content_uses_engine_gaps(content: &[u8]) -> bool {
+    [b"sh".as_slice(), b"BT", b"BI", b"BDC", b"gs", b"Do"]
+        .iter()
+        .any(|pat| content.windows(pat.len()).any(|w| w == *pat))
+}
 
 /// Axis-aligned rectangle in PDF points (page coordinate space: origin
 /// bottom-left, y up). Plain data at the engine/UI boundary.
@@ -224,6 +241,81 @@ impl PdfDoc {
             bail!("renderer produced an empty bitmap for page {}", index + 1);
         }
         Ok((pm.samples().to_vec(), w, h, pm.stride() as usize, pm.n()))
+    }
+
+    /// Render with the engine's own rasterizer (Phase 3): page content →
+    /// `Interp` in device space → RGB over white. `/Rotate != 0`, exotic
+    /// filters and device-size overflow error out — callers fall back to
+    /// MuPDF.
+    pub fn render_engine_rgb(&self, index: usize, scale: f64) -> Result<(Vec<u8>, u32, u32)> {
+        let engine = self.engine.as_ref().context("engine unavailable")?;
+        let m = engine.page_metrics(index as u64)?;
+        if m.rotate != 0 {
+            bail!("/Rotate rendering is MuPDF-only for now");
+        }
+        if !(scale.is_finite() && scale > 0.0) {
+            bail!("scale must be positive");
+        }
+        let [x0, y0, x1, y1] = m.box_user;
+        let s = scale * m.user_unit;
+        if !(s.is_finite() && s > 0.0) {
+            bail!("non-finite user→device scale");
+        }
+        let w_px = (((x1 - x0) * s).round() as i64).clamp(1, i64::from(u32::MAX)) as u32;
+        let h_px = (((y1 - y0) * s).round() as i64).clamp(1, i64::from(u32::MAX)) as u32;
+        if (w_px as u64) * (h_px as u64) > MAX_ENGINE_RENDER_PX {
+            bail!("engine render exceeds the device-pixel budget");
+        }
+        let content = engine.page_contents(index as u64)?;
+        // Prepend the user→device matrix: y flip + visible-box origin to 0,0.
+        // Display prints the exact round-trip decimal — no precision loss.
+        let head = format!("{s} 0 0 {} {} {} cm\n", -s, -x0 * s, y1 * s);
+        let mut stream = head.into_bytes();
+        stream.extend_from_slice(&content);
+        let img = tinta_engine::raster::interp::Interp::new(w_px, h_px).run(&stream)?;
+        Ok((img.data, img.width, img.height))
+    }
+
+    /// Arena render selection (Phase 3): engine-first when MuPDF is hostile
+    /// (huge/degenerate page trees) or the content sticks to operators the v1
+    /// interpreter paints (no shadings/inline images/text/transparency/
+    /// XObjects); otherwise MuPDF-first (its AA, text and shadings are
+    /// better) with the engine as fallback. Each direction falls back to the
+    /// other on error.
+    pub fn render_arena_rgb(
+        &self,
+        index: usize,
+        scale: f32,
+    ) -> Result<(Vec<u8>, u32, u32, usize, u8)> {
+        let engine_first = match &self.engine {
+            Some(e) => {
+                if e.page_count().unwrap_or(0) > ARENA_ENGINE_FIRST_PAGES {
+                    true
+                } else {
+                    match e.page_contents(index as u64) {
+                        Ok(content) => !content_uses_engine_gaps(&content),
+                        Err(_) => false, // engine can't read it → MuPDF
+                    }
+                }
+            }
+            None => false,
+        };
+        let mupdf = || self.render_rgb_scale(index, scale);
+        let engine = || {
+            self.render_engine_rgb(index, scale as f64)
+                .map(|(d, w, h)| (d, w, h, (w as usize) * 3, 3))
+        };
+        if engine_first {
+            match engine() {
+                Ok(r) => Ok(r),
+                Err(_) => mupdf(),
+            }
+        } else {
+            match mupdf() {
+                Ok(r) => Ok(r),
+                Err(_) => engine(),
+            }
+        }
     }
 
     fn render_pixmap(

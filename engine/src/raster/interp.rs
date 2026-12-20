@@ -44,10 +44,11 @@ impl Ctm {
     }
 
     /// Uniform scale estimate (sqrt of the mean squared linear scale) — used
-    /// for device-space line widths and curve flattening tolerance.
+    /// for device-space line widths and curve flattening tolerance. Mean of
+    /// the two column norms²: `/2.0` (identity must estimate exactly 1).
     pub fn scale(&self) -> f64 {
         let [a, b, c, d, ..] = self.0;
-        (((a * a + b * b) + (c * c + d * d)) / 4.0).sqrt()
+        (((a * a + b * b) + (c * c + d * d)) / 2.0).sqrt()
     }
 }
 
@@ -519,6 +520,28 @@ impl Interp {
         out
     }
 
+    /// Sub-pixel dash duty cycle (subsystem H, v1): when the dash pattern is
+    /// finer than one device pixel, every stroked pixel receives the painted
+    /// fraction of the pattern instead of individual dashes — the visible
+    /// tone of a guiones-style line (1e-6 pt dashes) is the duty, not the
+    /// dashes. Coarse patterns (>= 1 px period) keep v1's solid stroke.
+    fn apply_dash_duty(&self, cov: &[u8]) -> Vec<u8> {
+        if self.gs.dash.is_empty() {
+            return cov.to_vec();
+        }
+        let period: f64 = self.gs.dash.iter().sum();
+        if !(period.is_finite() && period > 0.0) || period * self.gs.ctm.scale() >= 1.0 {
+            return cov.to_vec();
+        }
+        // Even indices of the pattern paint; phase is ignored in v1 (exact
+        // for phase 0 and segments many periods long — the arena case).
+        let on: f64 = self.gs.dash.iter().step_by(2).sum();
+        let duty = (on / period).clamp(0.0, 1.0);
+        cov.iter()
+            .map(|c| ((*c as f64) * duty).round() as u8)
+            .collect()
+    }
+
     fn paint(&mut self, out: &mut Rgb, mode: PaintMode) {
         // Move the in-progress subpath into `subs` before rendering.
         self.flush_sub();
@@ -538,6 +561,7 @@ impl Interp {
                 let stroked = self.stroke_polys(&device);
                 let cov = render(&stroked, self.width, self.height, FillRule::Nonzero);
                 let cov = self.apply_clips(cov.coverage());
+                let cov = self.apply_dash_duty(&cov);
                 self.composite(out, &cov, self.gs.stroke.rgb());
             }
             PaintMode::FillStroke(rule) => {
@@ -547,6 +571,7 @@ impl Interp {
                 let stroked = self.stroke_polys(&device);
                 let cov = render(&stroked, self.width, self.height, FillRule::Nonzero);
                 let cov = self.apply_clips(cov.coverage());
+                let cov = self.apply_dash_duty(&cov);
                 self.composite(out, &cov, self.gs.stroke.rgb());
             }
         }
@@ -720,5 +745,34 @@ mod tests {
         // painting. (`%` starts a PDF comment — correctly not used here.)
         let img = run("1 0 0 rg re f @ # $ & 0 0 5 5 re f", 20, 20);
         assert_eq!(img.pixel(2, 2), [255, 0, 0]);
+    }
+
+    #[test]
+    fn subpixel_dash_renders_duty_tone() {
+        // Pattern period 0.001 user units << 1 px: the stroke band comes out
+        // at the duty tone (0.0006/0.001 = 0.6 red over white), not solid.
+        // Line y=5, width 1 → band [4.5, 5.5) paints row 4 (center 4.5).
+        let img = run("1 0 0 RG [0.0006 0.0004] 0 d 1 w 0 5 m 20 5 l S", 20, 10);
+        let [r, g, b] = img.pixel(10, 4);
+        assert!(r > 240, "red channel stays high, got {r}");
+        assert!((95..115).contains(&g), "green ≈ 255*0.4, got {g}");
+        assert!((95..115).contains(&b), "blue ≈ 255*0.4, got {b}");
+    }
+
+    #[test]
+    fn identity_ctm_scale_is_one() {
+        // Regression: the /4.0 variant estimated 0.707 for identity, drawing
+        // strokes √2 thinner than their line width.
+        assert!((Ctm::ID.scale() - 1.0).abs() < 1e-12);
+        let s = Ctm([2.0, 0.0, 0.0, 3.0, 0.0, 0.0]).scale();
+        assert!((s - 6.5f64.sqrt()).abs() < 1e-12); // sqrt((4+9)/2)
+    }
+
+    #[test]
+    fn coarse_dash_stays_solid_v1() {
+        // Period 4 px >= 1 px: v1 paints solid (dash subdivision is a later
+        // increment) — the pixel under the line is fully red.
+        let img = run("1 0 0 RG [2 2] 0 d 1 w 0 5 m 20 5 l S", 20, 10);
+        assert_eq!(img.pixel(10, 4), [255, 0, 0]);
     }
 }

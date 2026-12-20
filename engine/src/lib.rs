@@ -13,6 +13,7 @@
 //! MuPDF; `tinta` falls back to MuPDF for features the engine does not
 //! implement yet (rendering, fonts, images...).
 
+pub mod content;
 pub mod decompress;
 pub mod error;
 pub mod file;
@@ -82,6 +83,13 @@ impl Doc {
     pub fn get_object(&self, num: u32) -> Result<Option<lex::Val<'_>>> {
         let store = self.store();
         store.get(num)
+    }
+
+    /// Raw content-stream bytes of page `idx` (decoded), for the rasterizer.
+    pub fn page_contents(&self, idx: u64) -> Result<Vec<u8>> {
+        let store = self.store();
+        let pn = pages::page_obj(&store, idx)?;
+        content::page_contents(&store, pn)
     }
 }
 

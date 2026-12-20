@@ -177,7 +177,7 @@ pub fn run(args: &[String]) -> i32 {
                 continue;
             }
         };
-        let (samples, w, h, stride, comps) = match doc.render_rgb_scale(n - 1, escala) {
+        let (samples, w, h, stride, comps) = match doc.render_arena_rgb(n - 1, escala) {
             Ok(r) => r,
             Err(e) => {
                 error("pagina", n, &format!("{e:#}"));

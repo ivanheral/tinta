@@ -404,3 +404,55 @@ fn arena_infinito() {
     println!("infinito: open {open:?}, 3 navigations ok");
     assert!(open.as_secs_f64() < 30.0, "open too slow: {open:?}");
 }
+
+/// Phase 3: `/Contents` extraction — single Flate stream and array form.
+#[test]
+fn page_contents_extracts_streams() {
+    fn stream_obj(data: &[u8], filter: bool) -> Vec<u8> {
+        let (payload, filt) = if filter {
+            (zlib(data), " /Filter /FlateDecode")
+        } else {
+            (data.to_vec(), "")
+        };
+        let mut b = format!("<< /Length {}{filt} >>\nstream\n", payload.len()).into_bytes();
+        b.extend_from_slice(&payload);
+        b.extend_from_slice(b"\nendstream");
+        b
+    }
+    let raw_a = b"1 0 0 rg 0 0 10 10 re f";
+    let raw_b = b"0 0 5 5 re f";
+
+    let path = tmp_path("contents_single");
+    let objects = vec![
+        (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+        (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+        (
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>".to_vec(),
+        ),
+        (4, stream_obj(raw_a, true)),
+    ];
+    std::fs::write(&path, build_table_pdf(&objects, 1)).unwrap();
+    let doc = Doc::open(&path).unwrap();
+    assert_eq!(doc.page_contents(0).unwrap(), raw_a.to_vec());
+    std::fs::remove_file(&path).ok();
+
+    let path = tmp_path("contents_array");
+    let objects = vec![
+        (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+        (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+        (
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents [4 0 R 5 0 R] >>"
+                .to_vec(),
+        ),
+        (4, stream_obj(raw_a, true)),
+        (5, stream_obj(raw_b, false)),
+    ];
+    std::fs::write(&path, build_table_pdf(&objects, 1)).unwrap();
+    let doc = Doc::open(&path).unwrap();
+    let mut want = raw_a.to_vec();
+    want.extend_from_slice(raw_b);
+    assert_eq!(doc.page_contents(0).unwrap(), want);
+    std::fs::remove_file(&path).ok();
+}
