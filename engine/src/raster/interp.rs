@@ -146,11 +146,13 @@ impl Rgb {
         [self.data[i], self.data[i + 1], self.data[i + 2]]
     }
 
-    fn blend(&mut self, x: u32, y: u32, rgb: [u8; 3], alpha: f64) {
+    fn blend(&mut self, x: u32, y: u32, rgb: [u8; 3], c: u8) {
         let i = (y as usize * self.width as usize + x as usize) * 3;
+        let iv = (255 - c) as u32;
+        let ci = c as u32;
         for ch in 0..3 {
-            let dst = self.data[i + ch] as f64;
-            self.data[i + ch] = (dst * (1.0 - alpha) + rgb[ch] as f64 * alpha).round() as u8;
+            let dst = self.data[i + ch] as u32;
+            self.data[i + ch] = ((dst * iv + rgb[ch] as u32 * ci + 127) / 255) as u8;
         }
     }
 }
@@ -614,6 +616,36 @@ impl Interp {
         }
     }
 
+    /// Fused clip-AND + blend: intersects the coverage with the clip mask and
+    /// blends into `out` in ONE pass over the clip region. Cebolla's hot path
+    /// (a fill under a clip) otherwise pays two full-region passes (apply_clips
+    /// then composite).
+    fn composite_clipped(&self, out: &mut Rgb, cov: &[u8], rgb: [u8; 3]) {
+        let (rx0, ry0, rx1, ry1) =
+            self.clip_bbox
+                .unwrap_or((0.0, 0.0, self.width as f64, self.height as f64));
+        let x0 = (rx0 as usize).min(self.width as usize);
+        let y0 = (ry0 as usize).min(self.height as usize);
+        let x1 = (rx1 as usize).min(self.width as usize);
+        let y1 = (ry1 as usize).min(self.height as usize);
+        let mask = self.clip_mask.as_ref();
+        let w = self.width as usize;
+        for y in y0..y1 {
+            let base = y * w;
+            for x in x0..x1 {
+                let i = base + x;
+                let c = match mask {
+                    Some(m) => ((cov[i] as u32 * m[i] as u32) / 255) as u8,
+                    None => cov[i],
+                };
+                if c == 0 {
+                    continue;
+                }
+                out.blend(x as u32, y as u32, rgb, c);
+            }
+        }
+    }
+
     fn paint(&mut self, out: &mut Rgb, mode: PaintMode) {
         // Move the in-progress subpath into `subs` before rendering.
         self.flush_sub();
@@ -627,11 +659,10 @@ impl Interp {
             PaintMode::Fill(rule) => {
                 // Paint only inside the active clip region — outside it is
                 // masked away, so cebolla's full-page fills stay O(bbox).
-                // Coverage is mutated in place (no per-paint buffer copy).
+                // Fused clip-AND + blend in one pass (no buffer copy).
                 let mut raster =
                     render_region(&device, self.width, self.height, rule, self.clip_bbox);
-                self.apply_clips(raster.coverage_mut());
-                self.composite(out, raster.coverage(), self.gs.fill.rgb());
+                self.composite_clipped(out, raster.coverage(), self.gs.fill.rgb());
             }
             PaintMode::Stroke => {
                 let stroked = self.stroke_polys(&device);
@@ -649,8 +680,7 @@ impl Interp {
             PaintMode::FillStroke(rule) => {
                 let mut raster =
                     render_region(&device, self.width, self.height, rule, self.clip_bbox);
-                self.apply_clips(raster.coverage_mut());
-                self.composite(out, raster.coverage(), self.gs.fill.rgb());
+                self.composite_clipped(out, raster.coverage(), self.gs.fill.rgb());
                 let stroked = self.stroke_polys(&device);
                 let mut raster = render_region(
                     &stroked,
@@ -729,7 +759,7 @@ impl Interp {
                 if c == 0 {
                     continue;
                 }
-                out.blend(x as u32, y as u32, rgb, c as f64 / 255.0);
+                out.blend(x as u32, y as u32, rgb, c);
             }
         }
     }
