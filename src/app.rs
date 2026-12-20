@@ -937,43 +937,86 @@ impl eframe::App for TintaApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // Status bar
+        // ── Toolbar: wordmark + document name left, tools right ──
+        egui::Panel::top("toolbar").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    self.theme.accent(),
+                    egui::RichText::new("tinta").strong().size(17.0),
+                );
+                ui.add_space(8.0);
+                if let Some(d) = &self.doc {
+                    let name = d
+                        .source()
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| d.source().display().to_string());
+                    ui.label(ui::status_text(&name));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.doc.is_some() {
+                        if ui.checkbox(&mut self.state.night, "Night").changed() {
+                            self.persist();
+                        }
+                        if ui
+                            .button("Theme")
+                            .on_hover_text("Cycle theme (T)")
+                            .clicked()
+                        {
+                            self.theme = self.theme.next();
+                            self.persist();
+                        }
+                        if ui.button("+").on_hover_text("Zoom in").clicked() {
+                            self.set_zoom(apply_zoom(self.zoom, 0.15));
+                        }
+                        if ui.button("−").on_hover_text("Zoom out").clicked() {
+                            self.set_zoom(apply_zoom(self.zoom, -0.15));
+                        }
+                        if ui.button("Fit").on_hover_text("Fit width (0)").clicked() {
+                            self.set_zoom(Zoom::FitWidth);
+                        }
+                        if ui.button("Search").on_hover_text("Find (/)").clicked() {
+                            self.search.active = true;
+                            self.search.want_focus = true;
+                        }
+                        if ui
+                            .button("Outline")
+                            .on_hover_text("Toggle outline (B)")
+                            .clicked()
+                        {
+                            self.show_outline = !self.show_outline;
+                        }
+                    }
+                });
+            });
+        });
+
+        // ── Status bar: page + goto left, hint, zoom/mode right ──
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
-                let name = self
-                    .doc
-                    .as_ref()
-                    .map(|d| {
-                        d.source()
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| d.source().display().to_string())
-                    })
-                    .unwrap_or_else(|| "no file".into());
-                ui.label(ui::status_text(&name));
+                if self.doc.is_some() {
+                    let pages = format!("{}/{}", self.page_index + 1, self.page_count);
+                    ui.label(ui::status_text(&pages));
+                    let jump = ui.add(
+                        egui::TextEdit::singleline(&mut self.jump)
+                            .hint_text("goto")
+                            .desired_width(40.0),
+                    );
+                    if jump.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if let Ok(n) = self.jump.trim().parse::<usize>() {
+                            self.goto_page(n.saturating_sub(1));
+                            self.jump.clear();
+                        }
+                    }
+                }
                 if let Some(hint) = self.active_hint() {
+                    ui.add_space(10.0);
                     ui.label(ui::status_text(&format!("— {hint}")));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.doc.is_some() {
-                        ui.label(ui::status_text(self.zoom.label().as_str()));
                         ui.label(ui::status_text(self.mode.label()));
-                        let pages = format!("{}/{}", self.page_index + 1, self.page_count);
-                        ui.label(ui::status_text(&pages));
-                        let jump = ui.add(
-                            egui::TextEdit::singleline(&mut self.jump)
-                                .hint_text("goto")
-                                .desired_width(36.0),
-                        );
-                        if jump.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            if let Ok(n) = self.jump.trim().parse::<usize>() {
-                                self.goto_page(n.saturating_sub(1));
-                                self.jump.clear();
-                            }
-                        }
-                        if ui.checkbox(&mut self.state.night, "Night").changed() {
-                            self.persist();
-                        }
+                        ui.label(ui::status_text(self.zoom.label().as_str()));
                     }
                 });
             });
@@ -983,11 +1026,10 @@ impl eframe::App for TintaApp {
         let mut search_open = self.search.active;
         egui::Panel::top("search").show_collapsible(ui, &mut search_open, |ui| {
             ui.horizontal(|ui| {
-                ui.label(ui::status_text("Search"));
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.search.query)
-                        .hint_text("type, then Enter")
-                        .desired_width(260.0),
+                        .hint_text("Search — Enter to find")
+                        .desired_width(280.0),
                 );
                 if self.search.want_focus {
                     resp.request_focus();
@@ -1004,13 +1046,22 @@ impl eframe::App for TintaApp {
                 }
                 ui.separator();
                 ui.checkbox(&mut self.search.whole_word, "Whole word");
+                ui.add_space(6.0);
                 if self.search.scanning {
                     ui.label(ui::status_text("scanning…"));
                 } else if !self.search.hits.is_empty() {
-                    ui.label(ui::status_text(&format!(
-                        "{} results — n/N to navigate",
-                        self.search.hits.len()
-                    )));
+                    let n = self.search.hits.len();
+                    ui.colored_label(self.theme.accent(), format!("{n} results"));
+                    if ui.button("‹").on_hover_text("Previous hit (N)").clicked() {
+                        if let Some(hit) = self.search.move_current(-1) {
+                            self.goto_hit(&hit);
+                        }
+                    }
+                    if ui.button("›").on_hover_text("Next hit (N)").clicked() {
+                        if let Some(hit) = self.search.move_current(1) {
+                            self.goto_hit(&hit);
+                        }
+                    }
                 }
             });
         });
@@ -1020,10 +1071,14 @@ impl eframe::App for TintaApp {
         let mut outline_open = self.show_outline;
         egui::Panel::left("outline")
             .resizable(true)
-            .default_size(240.0)
+            .default_size(250.0)
             .show_collapsible(ui, &mut outline_open, |ui| {
-                ui.heading("Outline");
-                ui.separator();
+                ui.add_space(6.0);
+                ui.colored_label(
+                    self.theme.accent(),
+                    egui::RichText::new("Outline").strong().size(15.0),
+                );
+                ui.add_space(6.0);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -1043,35 +1098,58 @@ impl eframe::App for TintaApp {
         self.show_outline = outline_open;
 
         egui::CentralPanel::default().show(ui, |ui| {
-            // Welcome / error card: centered button + drag & drop hint.
+            // Welcome card: wordmark, tagline, open button, recents.
             if self.doc.is_none() {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(ui.available_height() * 0.32);
-                    ui.heading("tinta");
-                    ui.add_space(10.0);
-                    if let Some(err) = self.error.clone() {
-                        ui.colored_label(ui::error_color(), err);
-                        ui.add_space(6.0);
-                    }
-                    if ui.button("Open PDF").clicked() {
-                        self.pick_file();
-                    }
-                    ui.add_space(6.0);
-                    ui.label(ui::status_text("or drop a PDF onto the window"));
-                    let recent: Vec<String> = self.state.recent.iter().take(5).cloned().collect();
-                    if !recent.is_empty() {
-                        ui.add_space(10.0);
-                        ui.label(ui::status_text("Recent:"));
-                        for p in &recent {
-                            let name = PathBuf::from(p)
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_else(|| p.clone());
-                            if ui.button(&name).clicked() {
-                                self.open(&PathBuf::from(p));
+                    ui.add_space((ui.available_height() * 0.26).max(60.0));
+                    ui::card(ui).show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.colored_label(
+                                self.theme.accent(),
+                                egui::RichText::new("tinta").strong().size(34.0),
+                            );
+                            ui.add_space(2.0);
+                            ui.label(ui::status_text("open the file, read, close"));
+                            if let Some(err) = self.error.clone() {
+                                ui.add_space(10.0);
+                                ui.colored_label(ui::error_color(), err);
                             }
-                        }
-                    }
+                            ui.add_space(18.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Open PDF").strong().size(15.0),
+                                    )
+                                    .min_size(egui::vec2(140.0, 34.0)),
+                                )
+                                .clicked()
+                            {
+                                self.pick_file();
+                            }
+                            ui.add_space(8.0);
+                            ui.label(ui::status_text("or drop a PDF onto the window"));
+                            let recent: Vec<String> =
+                                self.state.recent.iter().take(5).cloned().collect();
+                            if !recent.is_empty() {
+                                ui.add_space(14.0);
+                                ui.label(ui::status_text("Recent"));
+                                ui.add_space(4.0);
+                                for p in &recent {
+                                    let name = PathBuf::from(p)
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().to_string())
+                                        .unwrap_or_else(|| p.clone());
+                                    if ui.button(&name).clicked() {
+                                        self.open(&PathBuf::from(p));
+                                    }
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(14.0);
+                    ui.label(ui::status_text(
+                        "J/K scroll · / search · B outline · T theme",
+                    ));
                 });
                 return;
             }
@@ -1156,6 +1234,12 @@ impl eframe::App for TintaApp {
                 .collect();
             let hl = self.search.current_hit().map(|h| (h.page, h.quad));
             let sel = self.selection.as_ref().map(|s| (s.page, s.quad));
+            // Soft drop shadow: pages float on the canvas (Apple-ish depth).
+            let shadow = egui::Color32::from_black_alpha(if matches!(self.theme, Theme::Dark) {
+                90
+            } else {
+                26
+            });
 
             let area_rect = ui.available_rect_before_wrap();
             self.content_rect = Some(area_rect);
@@ -1178,6 +1262,7 @@ impl eframe::App for TintaApp {
                         origin + egui::vec2(b.x, b.y),
                         egui::vec2(b.w, b.h),
                     );
+                    painter.rect_filled(r.translate(egui::vec2(0.0, 3.0)).expand(2.0), 6.0, shadow);
                     match tex {
                         Some(t) => {
                             painter.image(
