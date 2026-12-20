@@ -115,3 +115,41 @@ descend the whole tree). Phase 1b splits the GUI path by document size:
 Scrolling in lazy mode is confined to the laid-out window (page jumps /
 goto re-anchor the window around the target page); free pixel scrolling
 across a 1M-page document is not supported — navigation is by page.
+
+## Phase 3: engine rasterizer in the render path (`--arena`)
+
+The arena path (`src/arena.rs` → `PdfDoc::render_arena_rgb`) now renders
+with tinta's own rasterizer (`tinta_engine::raster::interp`) with a MuPDF
+fallback, selected per page:
+
+- **Engine-first** when MuPDF is hostile (page count > `ARENA_ENGINE_FIRST_PAGES`,
+  e.g. the `infinito` degenerate tree — MuPDF stack-overflows on `load_page`
+  and a crash cannot be caught for fallback) or when the content sticks to
+  operators v1 paints (naive scan for `sh`/`BT`/`BI`/`BDC`/`gs`/`Do`).
+- **MuPDF-first** otherwise (its AA, text and shadings are better), engine
+  as fallback. Each direction falls back to the other on error.
+- The GUI keeps pure MuPDF rendering (quality-first) until the engine's own
+  rasterization replaces it wholesale.
+
+Plumbing: `content.rs` extracts `/Contents` (single ref or array, identity
+or single FlateDecode, 256 MiB budget); `PageMetrics` exposes `box_user` +
+`user_unit`; `render_engine_rgb` prepends the user→device `cm` (y flip, box
+origin to 0,0, scale × UserUnit) and refuses `/Rotate != 0` (MuPDF-only for
+now) and device sizes over `MAX_ENGINE_RENDER_PX`.
+
+Engine subsystems landed with this phase (v1 scope):
+
+- **H (duty cycle)**: `apply_dash_duty` — when the dash period is finer than
+  one device pixel, stroke coverage is scaled by the painted fraction of the
+  pattern (`on/period`, phase ignored). This is what makes `guiones` render
+  its average line tone instead of solid lines. Coarse dashes stay solid
+  (subdivision is a later increment). Fixed on the way: `Ctm::scale()` divided
+  by 4 instead of 2 — identity estimated 0.707, drawing strokes √2 thin.
+- **K (clips)**: accumulated single coverage mask intersected bbox-limited
+  (`push_clip`/`zero_between`), with `q`/`Q` snapshots — `cebolla`'s 100k
+  clips are linear in the number of clips instead of re-rendering every clip
+  path per paint.
+
+Known v1 gaps (fall back to MuPDF via the scan above): shadings, text,
+inline images, XObjects, transparency groups, `/Rotate`, multi-filter chains,
+dash phase.
