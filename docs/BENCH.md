@@ -51,6 +51,27 @@ pass). Known tinta limitation: extreme zoom transforms reach MuPDF unclamped.
   events + PPM P6), documented in the README; the arena registers tinta via
   `cargo install --git --tag v0.2.0` (no separate adapter code).
 
+## Known limitations
+
+Two monsters stay out of reach at the 300 s / 1000 px limit, for structural
+(not incidental) reasons:
+
+- **cebolla** — 100k nested circular clips, each with a full-page fill under
+  it. The clip intersection costs O(area) per clip (~33k page-equivalents of
+  mask AND / zeroing / blend), which measures ~658 s real. Tried and rejected:
+  fused clip-AND+blend + integer blend (805→658 s); SIMD clip-AND via split
+  passes (no gain — splitting breaks the memory locality the fusion won);
+  exact-area trapezoidal AA (5× slower). Crossing 300 s would require SIMD on
+  the interleaved RGB blend itself — many hours of unsafe intrinsics for an
+  estimated ~300-400 s, i.e. still not reliably under. Documented limitation.
+- **fractal** — deeply nested patterns; TIMEOUT for every engine in the arena
+  table (tinta, mupdf, ghostscript, poppler, sumatrapdf). An outlier the whole
+  field fails, not tinta-specific.
+
+Also note **ovillo** passes on time (13 s) but at MAE 130: its million-edge
+weave falls back to centre sampling (exact-area AA on 1M edges is O(edges ×
+active), far too slow), so its tone is coarser than the MuPDF reference.
+
 ## Resultados automáticos (bench_arena.py)
 
 <!-- BENCH:AUTO:INICIO -->
