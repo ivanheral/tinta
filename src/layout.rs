@@ -60,9 +60,14 @@ impl PageBox {
     }
 }
 
-/// Full layout: one box per page plus total content height.
+/// Full layout: one box per laid-out page plus total content height.
+///
+/// `first` is the document page that `boxes[0]` corresponds to: 0 for a
+/// whole-document layout, >0 for a windowed layout (Phase 1b — huge
+/// documents only lay out a window around the current page).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Layout {
+    pub first: usize,
     pub boxes: Vec<PageBox>,
     pub total_h: f32,
 }
@@ -92,6 +97,24 @@ pub fn compute(
     ppp: f32,
     gap: f32,
 ) -> Layout {
+    compute_window(sizes, 0, 0.0, avail_w, zoom, mode, ppp, gap)
+}
+
+/// Layout for `sizes.len()` pages starting at document page `first` and
+/// placed at content y = `prefix_y` (the estimated top of page `first`).
+/// In `Book` mode `first` must be a row start (0 or an odd page) so pair
+/// parity matches the full-document layout.
+#[allow(clippy::too_many_arguments)] // pure layout math: one arg per input
+pub fn compute_window(
+    sizes: &[(f64, f64)],
+    first: usize,
+    prefix_y: f32,
+    avail_w: f32,
+    zoom: &Zoom,
+    mode: ViewMode,
+    ppp: f32,
+    gap: f32,
+) -> Layout {
     let mut boxes = Vec::with_capacity(sizes.len());
     if sizes.is_empty() {
         return Layout::default();
@@ -99,13 +122,14 @@ pub fn compute(
 
     match mode {
         ViewMode::Continuous => {
-            let mut y = 0.0;
+            let mut y = prefix_y;
             for &(w_pt, h_pt) in sizes {
                 let (w, h) = page_size(w_pt, h_pt, avail_w, zoom, ppp);
                 boxes.push(PageBox { x: 0.0, y, w, h });
                 y += h + gap;
             }
             Layout {
+                first,
                 boxes,
                 total_h: y.max(0.0),
             }
@@ -113,7 +137,7 @@ pub fn compute(
         ViewMode::Book => {
             // Rows: page 0 alone, then pairs (1,2), (3,4), ...
             let half_w = ((avail_w - gap) / 2.0).max(1.0);
-            let mut y = 0.0;
+            let mut y = prefix_y;
 
             let (w0, h0) = page_size(sizes[0].0, sizes[0].1, half_w, zoom, ppp);
             boxes.push(PageBox {
@@ -152,6 +176,7 @@ pub fn compute(
                 i += 2;
             }
             Layout {
+                first,
                 boxes,
                 total_h: y.max(0.0),
             }
@@ -267,5 +292,32 @@ mod tests {
         assert_eq!(spread_start(ViewMode::Book, 2), 1);
         assert_eq!(spread_start(ViewMode::Book, 3), 3);
         assert_eq!(spread_start(ViewMode::Book, 4), 3);
+    }
+
+    #[test]
+    fn window_layout_matches_full_layout_slice() {
+        let sizes = [LETTER, LETTER, LETTER, LETTER];
+        let full = compute(
+            &sizes,
+            800.0,
+            &Zoom::FitWidth,
+            ViewMode::Continuous,
+            1.0,
+            GAP,
+        );
+        let win = compute_window(
+            &sizes[1..3],
+            1,
+            full.boxes[1].y,
+            800.0,
+            &Zoom::FitWidth,
+            ViewMode::Continuous,
+            1.0,
+            GAP,
+        );
+        assert_eq!(win.first, 1);
+        assert_eq!(win.boxes.len(), 2);
+        assert!((win.boxes[0].y - full.boxes[1].y).abs() < 0.01);
+        assert!((win.boxes[1].y - full.boxes[2].y).abs() < 0.01);
     }
 }

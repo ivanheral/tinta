@@ -93,3 +93,25 @@ answers structural questions without MuPDF:
 - mimalloc is the global allocator in release builds (gated off for
   debug/test: mupdf-sys forces the release CRT, mimalloc-sys follows the
   cargo profile — mixing them fails the MSVC link, LNK2038).
+
+## Phase 1b: lazy GUI (huge documents)
+
+`app.rs::open()` used to size-scan every page at open, and the layout
+built a box per page each frame. Both are quadratic-ish on the arena
+monster (a degenerate 1M-level page tree makes every `page_metrics(i)`
+descend the whole tree). Phase 1b splits the GUI path by document size:
+
+- **Normal docs (`page_count <= LAZY_THRESHOLD` = 4096):** unchanged —
+  dense size scan at open, whole-document layout (`Layout::first == 0`).
+- **Huge docs:** `open()` seeds only the first `LAZY_SEED` (64) page
+  sizes (their average becomes `default_size`); per frame a window of
+  `2 * LAZY_MARGIN + 4` pages around `page_index` is laid out via
+  `layout::compute_window(sizes, first, prefix_y, …)`, where
+  `prefix_y` is the estimated content offset of page `first` (unknown
+  pages charged the default display height). Sizes for window pages are
+  filled on demand from the engine (`refresh_lazy_sizes` →
+  `Doc::page_metrics`); everything else falls back to `default_size`.
+
+Scrolling in lazy mode is confined to the laid-out window (page jumps /
+goto re-anchor the window around the target page); free pixel scrolling
+across a 1M-page document is not supported — navigation is by page.

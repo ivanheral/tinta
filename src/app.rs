@@ -38,6 +38,14 @@ const ZOOM_MIN: f64 = 25.0;
 const ZOOM_MAX: f64 = 800.0;
 /// Viewport fraction kept above a jumped-to page/hit.
 const GOTO_CENTER_FRACTION: f32 = 0.35;
+/// Documents up to this page count are laid out whole (dense size scan at
+/// open). Larger ones switch to lazy windowed layout (Phase 1b): a full
+/// size scan is quadratic on degenerate page trees (1M-page monsters).
+const LAZY_THRESHOLD: usize = 4096;
+/// Pages size-scanned at open for lazy documents (seed for the default).
+const LAZY_SEED: usize = 64;
+/// Pages laid out on each side of the current page in lazy mode.
+const LAZY_MARGIN: usize = 24;
 
 struct CachedPage {
     texture: egui::TextureHandle,
@@ -61,8 +69,18 @@ struct Drag {
 
 pub struct TintaApp {
     doc: Option<PdfDoc>,
-    /// Page sizes in PDF points, cached at open (layout math input).
+    /// Page count (engine/MuPDF; O(1) for the engine).
+    page_count: usize,
+    /// Whole-document page sizes in PDF points — filled at open only for
+    /// documents up to LAZY_THRESHOLD pages (dense, exact).
     page_sizes: Vec<(f64, f64)>,
+    /// Lazy document sizes: seeded at open (first LAZY_SEED pages), then
+    /// filled on demand as pages become visible. Sparse for huge docs.
+    size_cache: HashMap<usize, (f64, f64)>,
+    /// Fallback page size (average of the seed scan, else US Letter).
+    default_size: (f64, f64),
+    /// Sizes aligned with the current layout boxes (window-local).
+    view_sizes: Vec<(f64, f64)>,
     error: Option<String>,
 
     mode: ViewMode,
@@ -130,7 +148,11 @@ impl TintaApp {
 
         let mut app = Self {
             doc: None,
+            page_count: 0,
             page_sizes: Vec::new(),
+            size_cache: HashMap::new(),
+            default_size: (612.0, 792.0),
+            view_sizes: Vec::new(),
             error: None,
             mode: state.view_mode,
             zoom: Zoom::FitWidth,
@@ -186,30 +208,104 @@ impl TintaApp {
         Ok(app)
     }
 
+    /// Page size in points: dense table first, then lazy cache, then default.
+    /// Never queries the document — callers fill caches via `refresh_lazy_sizes`.
+    fn size_at(&self, i: usize) -> (f64, f64) {
+        if let Some(&s) = self.page_sizes.get(i) {
+            return s;
+        }
+        self.size_cache
+            .get(&i)
+            .copied()
+            .unwrap_or(self.default_size)
+    }
+
+    /// Estimated content-space y of page `first` for lazy layouts: unknown
+    /// pages are charged the default display height.
+    fn estimate_prefix(&self, first: usize, avail_w: f32, ppp: f32) -> f32 {
+        let default_h = layout::page_size(
+            self.default_size.0,
+            self.default_size.1,
+            avail_w,
+            &self.zoom,
+            ppp,
+        )
+        .1;
+        let mut y = (default_h + PAGE_GAP) * first as f32;
+        for (&i, &(w_pt, h_pt)) in &self.size_cache {
+            if i < first {
+                let h = layout::page_size(w_pt, h_pt, avail_w, &self.zoom, ppp).1;
+                y += h - default_h;
+            }
+        }
+        y.max(0.0)
+    }
+
+    /// Fill the lazy size cache for `[first, last)` by querying the
+    /// document (the engine answers without MuPDF's recursive tree walk).
+    fn refresh_lazy_sizes(&mut self, first: usize, last: usize) {
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        for i in first..last {
+            if self.size_cache.contains_key(&i) {
+                continue;
+            }
+            let s = doc.page_size_pt(i).unwrap_or(self.default_size);
+            self.size_cache.insert(i, s);
+        }
+    }
+
     fn open(&mut self, path: &PathBuf) {
         match PdfDoc::open(path) {
             Ok(doc) => {
                 let count = doc.page_count();
-                let mut sizes = Vec::with_capacity(count);
+                self.page_count = count;
+                self.size_cache.clear();
                 let mut fell_back = false;
-                for i in 0..count {
+                // Dense scan for normal documents; huge ones only seed the
+                // lazy cache — a full scan is quadratic on degenerate trees.
+                let dense = count <= LAZY_THRESHOLD;
+                let scan = if dense { count } else { count.min(LAZY_SEED) };
+                let mut sizes = Vec::with_capacity(if dense { count } else { 0 });
+                let mut sum = (0.0f64, 0.0f64);
+                for i in 0..scan {
                     match doc.page_size_pt(i) {
-                        Ok(s) => sizes.push(s),
+                        Ok(s) => {
+                            sum.0 += s.0;
+                            sum.1 += s.1;
+                            if dense {
+                                sizes.push(s);
+                            } else {
+                                self.size_cache.insert(i, s);
+                            }
+                        }
                         Err(_) => {
-                            sizes.push((612.0, 792.0));
                             fell_back = true;
+                            let d = (612.0, 792.0);
+                            if dense {
+                                sizes.push(d);
+                            } else {
+                                self.size_cache.insert(i, d);
+                            }
                         }
                     }
                 }
+                self.default_size = if sum.0 > 0.0 && sum.1 > 0.0 {
+                    (sum.0 / scan as f64, sum.1 / scan as f64)
+                } else {
+                    (612.0, 792.0)
+                };
                 let outline = doc.outline();
                 let key = doc.source().display().to_string();
                 let mem = self.state.per_file.get(&key).cloned();
                 self.doc = Some(doc);
                 self.page_sizes = sizes;
+                self.view_sizes.clear();
                 self.outline = outline;
 
                 let base_page = mem.as_ref().map(|m| m.page).unwrap_or(self.state.last_page);
-                let restored = base_page.min(self.page_sizes.len().saturating_sub(1));
+                let restored = base_page.min(self.page_count.saturating_sub(1));
                 self.page_index = layout::spread_start(self.mode, restored);
                 self.pending_goto = Some((self.page_index, None));
                 self.scroll_y = 0.0;
@@ -229,7 +325,10 @@ impl TintaApp {
             }
             Err(err) => {
                 self.doc = None;
+                self.page_count = 0;
                 self.page_sizes.clear();
+                self.size_cache.clear();
+                self.view_sizes.clear();
                 self.outline.clear();
                 self.error = Some(err.to_string());
             }
@@ -281,7 +380,7 @@ impl TintaApp {
     }
 
     fn change_page(&mut self, delta: isize) {
-        let count = self.page_sizes.len() as isize;
+        let count = self.page_count as isize;
         if count == 0 {
             return;
         }
@@ -303,7 +402,7 @@ impl TintaApp {
     }
 
     fn goto_page(&mut self, index: usize) {
-        let max = self.page_sizes.len().saturating_sub(1);
+        let max = self.page_count.saturating_sub(1);
         let p = index.min(max);
         let norm = layout::spread_start(self.mode, p);
         let changed = norm != self.page_index;
@@ -326,9 +425,7 @@ impl TintaApp {
 
     /// Target render width in physical pixels for a page.
     fn target_pixel_width(&self, index: usize, avail_x: f32, ppp: f32) -> u32 {
-        let Some(&(w_pt, _)) = self.page_sizes.get(index) else {
-            return 1;
-        };
+        let (w_pt, _) = self.size_at(index);
         if w_pt <= 0.0 {
             return 1;
         }
@@ -351,7 +448,8 @@ impl TintaApp {
         ppp: f32,
     ) {
         let Some(doc) = self.doc.as_ref() else { return };
-        for (i, b) in lay.boxes.iter().enumerate() {
+        for (k, b) in lay.boxes.iter().enumerate() {
+            let i = lay.first + k;
             if !(b.bottom() > top && b.y < bottom) {
                 continue;
             }
@@ -404,7 +502,7 @@ impl TintaApp {
         let cp = (pos.x - origin.x, pos.y - origin.y);
         for (i, b) in lay.boxes.iter().enumerate() {
             if b.contains(cp.0, cp.1) {
-                let (w_pt, h_pt) = *self.page_sizes.get(i)?;
+                let (w_pt, h_pt) = self.size_at(lay.first + i);
                 let scale = b.w / w_pt as f32;
                 if scale <= 0.0 {
                     return None;
@@ -420,8 +518,9 @@ impl TintaApp {
     /// Screen position -> PDF point on a *given* page (clamped to the box).
     fn map_pointer_to_page_clamped(&self, pos: egui::Pos2, page: usize) -> Option<(f32, f32)> {
         let origin = self.content_origin?;
-        let b = *self.layout.as_ref()?.boxes.get(page)?;
-        let (w_pt, h_pt) = *self.page_sizes.get(page)?;
+        let lay = self.layout.as_ref()?;
+        let b = *lay.boxes.get(page.checked_sub(lay.first)?)?;
+        let (w_pt, h_pt) = self.size_at(page);
         let scale = b.w / w_pt as f32;
         if scale <= 0.0 {
             return None;
@@ -691,7 +790,7 @@ impl TintaApp {
             self.goto_page(0);
         }
         if actions.goto_last {
-            self.goto_page(self.page_sizes.len().saturating_sub(1));
+            self.goto_page(self.page_count.saturating_sub(1));
         }
         if actions.zoom_reset {
             self.set_zoom(Zoom::FitWidth);
@@ -777,10 +876,13 @@ fn paint_overlay(
     round: f32,
 ) {
     let Some((i, q)) = item else { return };
-    let Some(&(w_pt, h_pt)) = sizes.get(i) else {
+    let Some(k) = i.checked_sub(lay.first) else {
         return;
     };
-    let Some(b) = lay.boxes.get(i) else { return };
+    let Some(&(w_pt, h_pt)) = sizes.get(k) else {
+        return;
+    };
+    let Some(b) = lay.boxes.get(k) else { return };
     let r = quad_to_screen(origin, *b, q, b.w / w_pt as f32, h_pt as f32);
     painter.rect_filled(r, round, color);
 }
@@ -814,7 +916,7 @@ impl eframe::App for TintaApp {
             let title = format!(
                 "tinta — {name} ({}/{})",
                 self.page_index + 1,
-                self.page_sizes.len()
+                self.page_count
             );
             if self.last_title.as_deref() != Some(title.as_str()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
@@ -856,7 +958,7 @@ impl eframe::App for TintaApp {
                     if self.doc.is_some() {
                         ui.label(ui::status_text(self.zoom.label().as_str()));
                         ui.label(ui::status_text(self.mode.label()));
-                        let pages = format!("{}/{}", self.page_index + 1, self.page_sizes.len());
+                        let pages = format!("{}/{}", self.page_index + 1, self.page_count);
                         ui.label(ui::status_text(&pages));
                         let jump = ui.add(
                             egui::TextEdit::singleline(&mut self.jump)
@@ -978,8 +1080,33 @@ impl eframe::App for TintaApp {
             let ppp = ui.ctx().pixels_per_point();
             self.viewport_h = avail.y;
 
-            let lay = layout::compute(
-                &self.page_sizes,
+            // Phase 1b: whole-document layout for normal docs; a window
+            // around the current page for huge ones — the size scan is the
+            // expensive part (quadratic on degenerate page trees).
+            let lazy_doc = self.page_count > LAZY_THRESHOLD;
+            let first = if lazy_doc {
+                layout::spread_start(self.mode, self.page_index.saturating_sub(LAZY_MARGIN))
+            } else {
+                0
+            };
+            let last = if lazy_doc {
+                (first + 2 * LAZY_MARGIN + 4).min(self.page_count)
+            } else {
+                self.page_count
+            };
+            if lazy_doc && first < last {
+                self.refresh_lazy_sizes(first, last);
+            }
+            let prefix_y = if lazy_doc {
+                self.estimate_prefix(first, avail.x, ppp)
+            } else {
+                0.0
+            };
+            self.view_sizes = (first..last).map(|i| self.size_at(i)).collect();
+            let lay = layout::compute_window(
+                &self.view_sizes,
+                first,
+                prefix_y,
                 avail.x,
                 &self.zoom,
                 self.mode,
@@ -990,11 +1117,12 @@ impl eframe::App for TintaApp {
 
             // Apply pending scroll requests (goto page / hit).
             if let Some((page, quad)) = self.pending_goto.take() {
-                let idx = page.min(lay.boxes.len().saturating_sub(1));
-                let mut y = lay.boxes.get(idx).map(|b| b.y).unwrap_or(0.0);
-                if let (Some(q), Some(&(w_pt, h_pt)), Some(b)) =
-                    (quad, self.page_sizes.get(idx), lay.boxes.get(idx))
-                {
+                let k = page
+                    .saturating_sub(lay.first)
+                    .min(lay.boxes.len().saturating_sub(1));
+                let mut y = lay.boxes.get(k).map(|b| b.y).unwrap_or(0.0);
+                if let (Some(q), Some(b)) = (quad, lay.boxes.get(k)) {
+                    let (w_pt, h_pt) = self.size_at(page);
                     let scale = b.w / w_pt as f32;
                     y += (h_pt as f32 - q.top) * scale - avail.y * GOTO_CENTER_FRACTION;
                 }
@@ -1014,7 +1142,8 @@ impl eframe::App for TintaApp {
                 .boxes
                 .iter()
                 .enumerate()
-                .map(|(i, b)| {
+                .map(|(k, b)| {
+                    let i = lay.first + k;
                     let vis = b.bottom() > top && b.y < bottom;
                     let tex = if vis {
                         let tw = self.target_pixel_width(i, avail.x, ppp);
@@ -1073,7 +1202,7 @@ impl eframe::App for TintaApp {
                     painter,
                     origin,
                     &lay,
-                    &self.page_sizes,
+                    &self.view_sizes,
                     hl,
                     self.theme.highlight(),
                     0.0,
@@ -1082,7 +1211,7 @@ impl eframe::App for TintaApp {
                     painter,
                     origin,
                     &lay,
-                    &self.page_sizes,
+                    &self.view_sizes,
                     sel,
                     self.theme.selection(),
                     1.0,
