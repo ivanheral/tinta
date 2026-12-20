@@ -64,6 +64,8 @@ fn main() -> anyhow::Result<()> {
     let app = TintaApp::bootstrap(opts).context("failed to initialize Tinta")?;
 
     let mut viewport = egui::ViewportBuilder::default();
+    // Initial window: DIN A4 portrait in pixels (210×297 mm at 96 DPI).
+    viewport = viewport.with_inner_size([794.0, 1123.0]);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../icon.png")) {
         viewport = viewport.with_icon(icon);
     }
