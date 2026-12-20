@@ -455,4 +455,25 @@ fn page_contents_extracts_streams() {
     want.extend_from_slice(raw_b);
     assert_eq!(doc.page_contents(0).unwrap(), want);
     std::fs::remove_file(&path).ok();
+
+    // Pluma-style: /Filter written as a single-entry array.
+    let path = tmp_path("contents_array_filter");
+    let z = zlib(raw_a);
+    let mut body =
+        format!("<< /Length {} /Filter [/FlateDecode] >>\nstream\n", z.len()).into_bytes();
+    body.extend_from_slice(&z);
+    body.extend_from_slice(b"\nendstream");
+    let objects = vec![
+        (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+        (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+        (
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>".to_vec(),
+        ),
+        (4, body),
+    ];
+    std::fs::write(&path, build_table_pdf(&objects, 1)).unwrap();
+    let doc = Doc::open(&path).unwrap();
+    assert_eq!(doc.page_contents(0).unwrap(), raw_a.to_vec());
+    std::fs::remove_file(&path).ok();
 }

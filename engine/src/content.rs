@@ -23,6 +23,13 @@ fn decode_stream(store: &Store, num: u32) -> Result<Vec<u8>> {
     match dict.get(b"Filter") {
         None => Ok(data.to_vec()),
         Some(Val::Name(n)) if &**n == b"FlateDecode" => flate_limited(data, CONTENT_BUDGET),
+        // Pluma-style PDFs write the filter as a single-entry array.
+        Some(Val::Array(items)) if items.len() == 1 => match &items[0] {
+            Val::Name(n) if &**n == b"FlateDecode" => flate_limited(data, CONTENT_BUDGET),
+            _ => Err(Error(format!(
+                "object {num}: unsupported /Filter array entry"
+            ))),
+        },
         _ => Err(Error(format!(
             "object {num}: unsupported /Filter (only plain or single FlateDecode)"
         ))),

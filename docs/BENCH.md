@@ -57,12 +57,12 @@ pass). Known tinta limitation: extreme zoom transforms reach MuPDF unclamped.
 
 | monstruo | sesión | páginas | estado | tinta | RSS | CPU | MAE vs ref | meta |
 |---|---|---|---|---|---|---|---|---|
-| fractal | portada | 1 | TIMEOUT | 300.015 s | 41 MB | 292.06 s | - | ✗ ✗ |
-| babel | portada | 1 | TIMEOUT | 300.026 s | 15 MB | 293.84 s | - | ✗ ✓ |
-| oraculo | portada | 1 | OK | 38.010 s | 20 MB | 37.52 s | 3.608 (max 255) | ✗ ✓ |
-| firmamento | portada | 1 | OK | 114.645 s | 24 MB | 111.64 s | 14.926 (max 255) | ✗ |
-| guiones | portada | 1 | OK | 0.451 s | 14 MB | 0.44 s | 52.28 (max 233) | ✗ |
-| ovillo | portada | 1 | OK | 235.652 s | 53 MB | 230.88 s | 7.127 (max 202) | ✗ |
+| fractal | portada | 1 | TIMEOUT | 300.068 s | 61 MB | 290.41 s | - | ✗ ✗ |
+| babel | portada | 1 | OK | 0.020 s | 18 MB | 0.05 s | 103.21 (max 255) | ✗ ✓ |
+| oraculo | portada | 1 | OK | 60.311 s | 22 MB | 59.06 s | 3.608 (max 255) | ✗ ✓ |
+| firmamento | portada | 1 | OK | 185.794 s | 26 MB | 178.45 s | 14.926 (max 255) | ✗ |
+| guiones | portada | 1 | OK | 0.600 s | 16 MB | 0.64 s | 52.28 (max 233) | ✗ |
+| ovillo | portada | 1 | OK | 15.523 s | 212 MB | 15.20 s | 51.384 (max 229) | ✗ |
 
 <!-- BENCH:AUTO:FIN -->
 
