@@ -5,6 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::decompress;
 use crate::error::{Error, Result};
@@ -12,6 +13,18 @@ use crate::lex::{Dict, Parser, Val};
 use crate::xref::{Entry, Xref};
 
 const MAX_REF_DEPTH: u32 = 32;
+
+/// Temporary profiling counters: object-stream cache hits vs decompressions.
+pub static STM_HITS: AtomicUsize = AtomicUsize::new(0);
+pub static STM_DECOMPRESS: AtomicUsize = AtomicUsize::new(0);
+
+/// (hits, decompressions) since process start — diagnostics only.
+pub fn cache_stats() -> (usize, usize) {
+    (
+        STM_HITS.load(Ordering::Relaxed),
+        STM_DECOMPRESS.load(Ordering::Relaxed),
+    )
+}
 
 struct CachedStm {
     data: Vec<u8>,
@@ -126,8 +139,10 @@ impl<'a> Store<'a> {
             return Err(Error("object stream chain too deep".into()));
         }
         if let Some(c) = self.cache.borrow_mut().get(stm) {
+            STM_HITS.fetch_add(1, Ordering::Relaxed);
             return Ok(c);
         }
+        STM_DECOMPRESS.fetch_add(1, Ordering::Relaxed);
         // Not cached: locate the stream object and decompress it.
         let Some(entry) = self.xref.get(stm) else {
             return Err(Error(format!("object stream {stm} not in xref")));

@@ -49,10 +49,13 @@ impl Doc {
         Ok(Self {
             data,
             xref,
-            // 64 MiB: arena object streams run ~20 MiB decompressed (small
-            // tree nodes share streams with ~10 KiB fractal content); a
-            // smaller budget thrashes on every level of a deep descent.
-            cache: RefCell::new(StmCache::new(64 * 1024 * 1024)),
+            // Object-stream cache. The budget is a cap, not a pre-allocation:
+            // normal PDFs touch a handful of streams and stay tiny. Pathological
+            // page trees (infinito: ~2228 streams, ~1 GB decompressed) are
+            // random-access bound — a small budget evicts and re-decompresses
+            // the same streams repeatedly (~50% misses at 64 MiB). A larger
+            // budget keeps streams resident so each decompresses ~once.
+            cache: RefCell::new(StmCache::new(512 * 1024 * 1024)),
         })
     }
 
