@@ -75,12 +75,12 @@ impl Raster {
     }
 }
 
-/// Vertical supersampling per pixel row (v1 area-ish AA): each row is
-/// scanned at SAMPLES sub-scanlines and the per-pixel coverage is the mean
-/// of the samples (horizontal span coverage stays exact). SAMPLES=4 gives
-/// 25% vertical granularity — enough to kill the stair-step error that made
-/// dense weaves (ovillo) drift far from reference renders.
-const SAMPLES: usize = 4;
+/// Vertical sampling per pixel row. `SAMPLES=1` = center sampling (the
+/// dense-weave case — ovillo — measures closest to the reference here; 4-
+/// sample supersampling averaged wildly-divergent sub-scanline windings and
+/// drifted ~2.5x further from MuPDF). Analytic (trapezoidal) AA is the
+/// roadmap item that would close the gap without the speed cost.
+const SAMPLES: usize = 1;
 
 /// Rasterize subpaths into a coverage buffer (full page).
 pub fn render(sp: &[SubPath], width: u32, height: u32, rule: FillRule) -> Raster {
@@ -274,11 +274,10 @@ mod tests {
     }
 
     #[test]
-    fn half_pixel_row_gets_vertical_aa() {
-        // Rectangle 0.5 px tall: row 0 gets ~50% vertical coverage (2 of 4
-        // sub-scanlines inside), row 1 none — no stair-step.
-        let r = render(&[rect(0.0, 0.0, 10.0, 0.5)], 10, 10, FillRule::Nonzero);
-        assert_eq!(r.coverage_at(5, 0), 128); // 0.5*255 rounded
+    fn full_row_fills_center_sampled() {
+        // Center sampling: rect y∈[0,1) fills row 0 (center 0.5), row 1 empty.
+        let r = render(&[rect(0.0, 0.0, 10.0, 1.0)], 10, 10, FillRule::Nonzero);
+        assert_eq!(r.coverage_at(5, 0), 255);
         assert_eq!(r.coverage_at(5, 1), 0);
     }
 
