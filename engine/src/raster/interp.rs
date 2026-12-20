@@ -1,0 +1,724 @@
+//! Content-stream interpreter (Phase 2 core): graphics state + path painting
+//! operators consumed into coverage rasterization.
+//!
+//! v1 scope: DeviceGray/DeviceRGB/DeviceCMYK paint, `f`/`S`/`s`/`B` painting,
+//! naive clip masks (incremental `active_clip_bbox` masks — subsystem K —
+//! replace them), curves flattened adaptively in device space, solid-line
+//! stroke as per-segment quads (the duty-cycle dash engine — subsystem H —
+//! replaces the stroke path). Text operators are skipped for now.
+//!
+//! Everything stays tolerant: malformed content is skipped, never fatal
+//! (PDF viewers must degrade, not crash).
+
+use super::{render, FillRule, Point, SubPath};
+use crate::error::Result;
+use crate::lex::{Parser, Val};
+
+/// 2x3 CTM stored row-major: `[a, b, c, d, e, f]`.
+/// Point map: `x' = a*x + c*y + e`, `y' = b*x + d*y + f`.
+#[derive(Clone, Copy, Debug)]
+pub struct Ctm(pub [f64; 6]);
+
+impl Ctm {
+    pub const ID: Ctm = Ctm([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+
+    /// PDF `cm`: the new CTM is `m` pre-multiplied onto `self` (`m x self`).
+    pub fn then(self, m: Ctm) -> Ctm {
+        let [a, b, c, d, e, f] = m.0; // specified matrix (left)
+        let [p, q, r, s, t, u] = self.0; // old CTM (right)
+        Ctm([
+            a * p + b * r,
+            a * q + b * s,
+            c * p + d * r,
+            c * q + d * s,
+            e * p + f * r + t,
+            e * q + f * s + u,
+        ])
+    }
+
+    pub fn apply(&self, x: f64, y: f64) -> Point {
+        Point {
+            x: self.0[0] * x + self.0[2] * y + self.0[4],
+            y: self.0[1] * x + self.0[3] * y + self.0[5],
+        }
+    }
+
+    /// Uniform scale estimate (sqrt of the mean squared linear scale) — used
+    /// for device-space line widths and curve flattening tolerance.
+    pub fn scale(&self) -> f64 {
+        let [a, b, c, d, ..] = self.0;
+        (((a * a + b * b) + (c * c + d * d)) / 4.0).sqrt()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Color {
+    cs: u8, // 0 gray, 1 rgb, 2 cmyk
+    v: [f64; 4],
+}
+
+impl Color {
+    fn rgb(&self) -> [u8; 3] {
+        match self.cs {
+            0 => {
+                let g = (self.v[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                [g, g, g]
+            }
+            1 => [
+                (self.v[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (self.v[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (self.v[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            ],
+            _ => {
+                let [c, m, y, k] = self.v;
+                let conv = |x: f64| {
+                    ((1.0 - x.clamp(0.0, 1.0)) * (1.0 - k.clamp(0.0, 1.0)) * 255.0).round() as u8
+                };
+                [conv(c), conv(m), conv(y)]
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct GState {
+    ctm: Ctm,
+    line_width: f64,
+    dash: Vec<f64>,
+    dash_phase: f64,
+    cap: i64,
+    join: i64,
+    miter: f64,
+    fill: Color,
+    stroke: Color,
+}
+
+impl Default for GState {
+    fn default() -> Self {
+        Self {
+            ctm: Ctm::ID,
+            line_width: 1.0,
+            dash: Vec::new(),
+            dash_phase: 0.0,
+            cap: 0,
+            join: 0,
+            miter: 10.0,
+            fill: Color {
+                cs: 0,
+                v: [0.0, 0.0, 0.0, 0.0],
+            },
+            stroke: Color {
+                cs: 0,
+                v: [0.0, 0.0, 0.0, 0.0],
+            },
+        }
+    }
+}
+
+/// Clip entry: subpaths in user space + rule + accumulated bounding box
+/// (`active_clip_bbox` — subsystem K shrinks masks against this).
+#[derive(Clone)]
+struct Clip {
+    paths: Vec<SubPath>,
+    rule: FillRule,
+    /// Accumulated clip bounding box — subsystem K (cebolla) shrinks masks
+    /// against this; v1 stores it for that increment.
+    #[allow(dead_code)]
+    bbox: Option<(f64, f64, f64, f64)>,
+}
+
+/// What a painting operator does.
+#[derive(Clone, Copy)]
+enum PaintMode {
+    Fill(FillRule),
+    Stroke,
+    FillStroke(FillRule),
+}
+
+/// RGB output composited over white (the opaque rendering contract).
+#[derive(Clone, Debug)]
+pub struct Rgb {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+impl Rgb {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            data: vec![255; width as usize * height as usize * 3], // white
+        }
+    }
+
+    pub fn pixel(&self, x: u32, y: u32) -> [u8; 3] {
+        let i = (y as usize * self.width as usize + x as usize) * 3;
+        [self.data[i], self.data[i + 1], self.data[i + 2]]
+    }
+
+    fn blend(&mut self, x: u32, y: u32, rgb: [u8; 3], alpha: f64) {
+        let i = (y as usize * self.width as usize + x as usize) * 3;
+        for ch in 0..3 {
+            let dst = self.data[i + ch] as f64;
+            self.data[i + ch] = (dst * (1.0 - alpha) + rgb[ch] as f64 * alpha).round() as u8;
+        }
+    }
+}
+
+pub struct Interp {
+    width: u32,
+    height: u32,
+    gs: GState,
+    stack: Vec<GState>,
+    clips: Vec<Clip>,
+    /// Current subpath being built (user space).
+    path: Vec<Point>,
+    /// Completed subpaths of the current path.
+    subs: Vec<SubPath>,
+    /// Last cubic's control points (for `v`/`y` reflection).
+    last_c1: Option<Point>,
+    last_c2: Option<Point>,
+}
+
+impl Interp {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            gs: GState::default(),
+            stack: Vec::new(),
+            clips: Vec::new(),
+            path: Vec::new(),
+            subs: Vec::new(),
+            last_c1: None,
+            last_c2: None,
+        }
+    }
+
+    /// Interpret a content stream into an RGB image. Tolerant: unknown or
+    /// malformed operators are skipped.
+    pub fn run(&mut self, content: &[u8]) -> Result<Rgb> {
+        let mut out = Rgb::new(self.width, self.height);
+        let mut parser = Parser::new(content);
+        let mut args: Vec<Val<'_>> = Vec::new();
+        while let Some(v) = parser.next_val() {
+            match v {
+                Val::Op(op) => {
+                    self.dispatch(&op, &args, &mut out);
+                    args.clear();
+                }
+                other => args.push(other),
+            }
+        }
+        Ok(out)
+    }
+
+    fn num(&self, args: &[Val], i: usize) -> Option<f64> {
+        args.get(i).and_then(Val::as_f64)
+    }
+
+    fn nums(&self, args: &[Val], n: usize) -> Option<[f64; 6]> {
+        if args.len() < n || !args.iter().take(n).all(|a| a.as_f64().is_some()) {
+            return None;
+        }
+        let mut out = [0.0; 6];
+        for (o, v) in out.iter_mut().zip(args.iter()) {
+            *o = v.as_f64()?;
+        }
+        Some(out)
+    }
+
+    fn dispatch(&mut self, op: &[u8], args: &[Val], out: &mut Rgb) {
+        match op {
+            b"m" => {
+                if let (Some(x), Some(y)) = (self.num(args, 0), self.num(args, 1)) {
+                    self.flush_sub();
+                    self.path = vec![Point { x, y }];
+                    self.last_c1 = None;
+                    self.last_c2 = None;
+                }
+            }
+            b"l" => {
+                if let (Some(x), Some(y)) = (self.num(args, 0), self.num(args, 1)) {
+                    self.path.push(Point { x, y });
+                    self.last_c1 = None;
+                    self.last_c2 = None;
+                }
+            }
+            b"c" => {
+                if let Some([x1, y1, x2, y2, x3, y3]) = self.nums(args, 6) {
+                    let start = self.path.last().copied().unwrap_or(Point { x: x1, y: y1 });
+                    let c1 = Point { x: x1, y: y1 };
+                    let c2 = Point { x: x2, y: y2 };
+                    self.flatten_cubic(start, c1, c2, Point { x: x3, y: y3 });
+                    self.last_c1 = Some(c1);
+                    self.last_c2 = Some(c2);
+                }
+            }
+            b"v" | b"y" => {
+                if let Some([x2, y2, x3, y3]) = self.nums2(args, 4) {
+                    let cur = self.path.last().copied().unwrap_or(Point::default());
+                    let c2 = Point { x: x2, y: y2 };
+                    let c3 = Point { x: x3, y: y3 };
+                    // `v` reflects the previous second control point; `y`
+                    // reflects the previous second control too but takes the
+                    // first control as given (ISO 32000-1 §8.5.2.3.3/4).
+                    let c1 = if op == b"v" {
+                        match self.last_c2 {
+                            Some(prev) => Point {
+                                x: 2.0 * cur.x - prev.x,
+                                y: 2.0 * cur.y - prev.y,
+                            },
+                            None => cur,
+                        }
+                    } else {
+                        match self.last_c1 {
+                            Some(prev) => Point {
+                                x: 2.0 * cur.x - prev.x,
+                                y: 2.0 * cur.y - prev.y,
+                            },
+                            None => cur,
+                        }
+                    };
+                    self.flatten_cubic(cur, c1, c2, c3);
+                    self.last_c1 = Some(c1);
+                    self.last_c2 = Some(c2);
+                }
+            }
+            b"re" => {
+                if let (Some(x), Some(y), Some(w), Some(h)) = (
+                    self.num(args, 0),
+                    self.num(args, 1),
+                    self.num(args, 2),
+                    self.num(args, 3),
+                ) {
+                    self.flush_sub();
+                    self.path = vec![
+                        Point { x, y },
+                        Point { x: x + w, y },
+                        Point { x: x + w, y: y + h },
+                        Point { x, y: y + h },
+                        Point { x, y },
+                    ];
+                    self.last_c1 = None;
+                    self.last_c2 = None;
+                }
+            }
+            b"h" => {
+                if let (Some(first), Some(last)) =
+                    (self.path.first().copied(), self.path.last().copied())
+                {
+                    if first.x != last.x || first.y != last.y {
+                        self.path.push(first);
+                    }
+                }
+            }
+            b"W" | b"W*" => {
+                let rule = if op == b"W" {
+                    FillRule::Nonzero
+                } else {
+                    FillRule::EvenOdd
+                };
+                self.flush_sub();
+                let bbox = subpath_bbox(&self.subs);
+                self.clips.push(Clip {
+                    paths: std::mem::take(&mut self.subs),
+                    rule,
+                    bbox,
+                });
+                self.path.clear();
+            }
+            b"n" => {
+                // End path without painting (clip paths already moved by W/W*).
+                self.path.clear();
+                self.subs.clear();
+            }
+            b"f" | b"F" => self.paint(out, PaintMode::Fill(FillRule::Nonzero)),
+            b"f*" => self.paint(out, PaintMode::Fill(FillRule::EvenOdd)),
+            b"S" => self.paint(out, PaintMode::Stroke),
+            b"s" => {
+                // Close every subpath, then stroke.
+                self.flush_sub();
+                for s in self.subs.iter_mut() {
+                    if let (Some(first), Some(last)) =
+                        (s.pts.first().copied(), s.pts.last().copied())
+                    {
+                        if first.x != last.x || first.y != last.y {
+                            s.pts.push(first);
+                        }
+                    }
+                }
+                self.paint(out, PaintMode::Stroke);
+            }
+            b"B" => self.paint(out, PaintMode::FillStroke(FillRule::Nonzero)),
+            b"B*" => self.paint(out, PaintMode::FillStroke(FillRule::EvenOdd)),
+            b"b" => self.paint(out, PaintMode::FillStroke(FillRule::Nonzero)),
+            b"b*" => self.paint(out, PaintMode::FillStroke(FillRule::EvenOdd)),
+            b"q" => self.stack.push(self.gs.clone()),
+            b"Q" => {
+                if let Some(gs) = self.stack.pop() {
+                    self.gs = gs;
+                }
+                if !self.clips.is_empty() {
+                    self.clips.pop();
+                }
+            }
+            b"cm" => {
+                if let Some([a, b, c, d, e, f]) = self.nums(args, 6) {
+                    let m = Ctm([a, b, c, d, e, f]);
+                    self.gs.ctm = self.gs.ctm.then(m);
+                }
+            }
+            b"w" => {
+                if let Some(w) = self.num(args, 0) {
+                    self.gs.line_width = w;
+                }
+            }
+            b"J" => self.gs.cap = args.first().and_then(Val::as_i64).unwrap_or(0),
+            b"j" => self.gs.join = args.first().and_then(Val::as_i64).unwrap_or(0),
+            b"M" => {
+                if let Some(m) = self.num(args, 0) {
+                    self.gs.miter = m;
+                }
+            }
+            b"d" => {
+                // Dash array (args[0]) + phase (args[1]); stored for the
+                // duty-cycle engine (subsystem H).
+                self.gs.dash_phase = self.num(args, 1).unwrap_or(0.0);
+                match args.first() {
+                    Some(Val::Array(arr)) => {
+                        self.gs.dash = arr.iter().filter_map(|v| v.as_f64()).collect()
+                    }
+                    _ => self.gs.dash.clear(),
+                }
+            }
+            b"G" | b"g" => {
+                if let Some(gv) = self.num(args, 0) {
+                    let c = Color {
+                        cs: 0,
+                        v: [gv, 0.0, 0.0, 0.0],
+                    };
+                    if op == b"G" {
+                        self.gs.stroke = c;
+                    } else {
+                        self.gs.fill = c;
+                    }
+                }
+            }
+            b"RG" | b"rg" => {
+                if let Some([r, g, b, ..]) = self.nums3(args) {
+                    let c = Color {
+                        cs: 1,
+                        v: [r, g, b, 0.0],
+                    };
+                    if op == b"RG" {
+                        self.gs.stroke = c;
+                    } else {
+                        self.gs.fill = c;
+                    }
+                }
+            }
+            b"K" | b"k" => {
+                if let Some([c, m, y, k, ..]) = self.nums3(args) {
+                    let c4 = Color {
+                        cs: 2,
+                        v: [c, m, y, k],
+                    };
+                    if op == b"K" {
+                        self.gs.stroke = c4;
+                    } else {
+                        self.gs.fill = c4;
+                    }
+                }
+            }
+            // Text operators (BT/ET/Tf/...) are skipped in v1; glyph LOD and
+            // text rasterization land in a later Phase 2 increment.
+            _ => {}
+        }
+    }
+
+    fn nums2(&self, args: &[Val], n: usize) -> Option<[f64; 4]> {
+        if args.len() < n || !args.iter().take(n).all(|a| a.as_f64().is_some()) {
+            return None;
+        }
+        let mut out = [0.0; 4];
+        for (o, v) in out.iter_mut().zip(args.iter()) {
+            *o = v.as_f64()?;
+        }
+        Some(out)
+    }
+
+    fn nums3(&self, args: &[Val]) -> Option<[f64; 4]> {
+        self.nums2(args, 4).or_else(|| {
+            if args.len() >= 3 && args.iter().take(3).all(|a| a.as_f64().is_some()) {
+                Some([
+                    self.num(args, 0)?,
+                    self.num(args, 1)?,
+                    self.num(args, 2)?,
+                    0.0,
+                ])
+            } else {
+                None
+            }
+        })
+    }
+
+    fn flush_sub(&mut self) {
+        if self.path.len() >= 2 {
+            self.subs.push(SubPath::new(std::mem::take(&mut self.path)));
+        } else {
+            self.path.clear();
+        }
+    }
+
+    /// Adaptive cubic flattening (0.25 px device-space chord tolerance),
+    /// iterative subdivision on an explicit stack.
+    fn flatten_cubic(&mut self, p0: Point, c1: Point, c2: Point, p1: Point) {
+        let tol = 0.25 / self.gs.ctm.scale().max(f64::MIN_POSITIVE);
+        let mut stack = vec![(p0, c1, c2, p1)];
+        while let Some((a, b, c, d)) = stack.pop() {
+            if flat_enough(a, b, c, d, tol) {
+                self.path.push(d);
+            } else {
+                let (l1, l2, m1, m2, mid) = subdivide(a, b, c, d);
+                stack.push((mid, m1, m2, d));
+                stack.push((a, l1, l2, mid));
+            }
+        }
+    }
+
+    fn transform_subs(&self, subs: &[SubPath]) -> Vec<SubPath> {
+        let ctm = self.gs.ctm;
+        subs.iter()
+            .map(|s| SubPath::new(s.pts.iter().map(|p| ctm.apply(p.x, p.y)).collect()))
+            .collect()
+    }
+
+    fn device_subs(&self) -> Vec<SubPath> {
+        self.transform_subs(&self.subs)
+    }
+
+    /// Intersect a coverage buffer with every active clip (v1: full masks;
+    /// subsystem K makes this incremental over `active_clip_bbox`).
+    fn apply_clips(&self, cov: &[u8]) -> Vec<u8> {
+        if self.clips.is_empty() {
+            return cov.to_vec();
+        }
+        let mut out = cov.to_vec();
+        for clip in &self.clips {
+            if clip.paths.is_empty() {
+                continue;
+            }
+            let device = self.transform_subs(&clip.paths);
+            let mask = render(&device, self.width, self.height, clip.rule);
+            for (o, m) in out.iter_mut().zip(mask.coverage()) {
+                *o = ((*o as u32 * *m as u32) / 255) as u8;
+            }
+        }
+        out
+    }
+
+    fn paint(&mut self, out: &mut Rgb, mode: PaintMode) {
+        // Move the in-progress subpath into `subs` before rendering.
+        self.flush_sub();
+        let device = self.device_subs();
+        if device.is_empty() {
+            self.path.clear();
+            self.subs.clear();
+            return;
+        }
+        match mode {
+            PaintMode::Fill(rule) => {
+                let cov = render(&device, self.width, self.height, rule);
+                let cov = self.apply_clips(cov.coverage());
+                self.composite(out, &cov, self.gs.fill.rgb());
+            }
+            PaintMode::Stroke => {
+                let stroked = self.stroke_polys(&device);
+                let cov = render(&stroked, self.width, self.height, FillRule::Nonzero);
+                let cov = self.apply_clips(cov.coverage());
+                self.composite(out, &cov, self.gs.stroke.rgb());
+            }
+            PaintMode::FillStroke(rule) => {
+                let cov = render(&device, self.width, self.height, rule);
+                let cov = self.apply_clips(cov.coverage());
+                self.composite(out, &cov, self.gs.fill.rgb());
+                let stroked = self.stroke_polys(&device);
+                let cov = render(&stroked, self.width, self.height, FillRule::Nonzero);
+                let cov = self.apply_clips(cov.coverage());
+                self.composite(out, &cov, self.gs.stroke.rgb());
+            }
+        }
+        self.path.clear();
+        self.subs.clear();
+    }
+
+    /// v1 stroke: per-segment quads (butt caps, solid). Subsystem H replaces
+    /// this with the duty-cycle dash engine + proper joins/caps.
+    fn stroke_polys(&self, device: &[SubPath]) -> Vec<SubPath> {
+        let lw = (self.gs.line_width * self.gs.ctm.scale()) / 2.0;
+        let mut polys = Vec::new();
+        for sub in device {
+            for w in sub.pts.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                let dx = b.x - a.x;
+                let dy = b.y - a.y;
+                let len = (dx * dx + dy * dy).sqrt();
+                if len < f64::MIN_POSITIVE {
+                    continue;
+                }
+                let nx = -dy / len * lw;
+                let ny = dx / len * lw;
+                polys.push(SubPath::new(vec![
+                    Point {
+                        x: a.x + nx,
+                        y: a.y + ny,
+                    },
+                    Point {
+                        x: b.x + nx,
+                        y: b.y + ny,
+                    },
+                    Point {
+                        x: b.x - nx,
+                        y: b.y - ny,
+                    },
+                    Point {
+                        x: a.x - nx,
+                        y: a.y - ny,
+                    },
+                    Point {
+                        x: a.x + nx,
+                        y: a.y + ny,
+                    },
+                ]));
+            }
+        }
+        polys
+    }
+
+    fn composite(&self, out: &mut Rgb, cov: &[u8], rgb: [u8; 3]) {
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let c = cov[y as usize * self.width as usize + x as usize];
+                if c == 0 {
+                    continue;
+                }
+                out.blend(x, y, rgb, c as f64 / 255.0);
+            }
+        }
+    }
+}
+
+fn flat_enough(a: Point, b: Point, c: Point, d: Point, tol: f64) -> bool {
+    // Both control points within `tol` of the chord a-d.
+    let dx = d.x - a.x;
+    let dy = d.y - a.y;
+    let len2 = dx * dx + dy * dy;
+    if len2 < f64::MIN_POSITIVE {
+        return true;
+    }
+    for p in [b, c] {
+        let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2;
+        let px = a.x + t * dx;
+        let py = a.y + t * dy;
+        let ex = p.x - px;
+        let ey = p.y - py;
+        if ex * ex + ey * ey > tol * tol {
+            return false;
+        }
+    }
+    true
+}
+
+fn subdivide(a: Point, b: Point, c: Point, d: Point) -> (Point, Point, Point, Point, Point) {
+    let ab = Point {
+        x: (a.x + b.x) / 2.0,
+        y: (a.y + b.y) / 2.0,
+    };
+    let bc = Point {
+        x: (b.x + c.x) / 2.0,
+        y: (b.y + c.y) / 2.0,
+    };
+    let cd = Point {
+        x: (c.x + d.x) / 2.0,
+        y: (c.y + d.y) / 2.0,
+    };
+    let abc = Point {
+        x: (ab.x + bc.x) / 2.0,
+        y: (ab.y + bc.y) / 2.0,
+    };
+    let bcd = Point {
+        x: (bc.x + cd.x) / 2.0,
+        y: (bc.y + cd.y) / 2.0,
+    };
+    let m = Point {
+        x: (abc.x + bcd.x) / 2.0,
+        y: (abc.y + bcd.y) / 2.0,
+    };
+    (ab, abc, bcd, cd, m)
+}
+
+fn subpath_bbox(subs: &[SubPath]) -> Option<(f64, f64, f64, f64)> {
+    let mut bbox: Option<(f64, f64, f64, f64)> = None;
+    for s in subs {
+        for p in &s.pts {
+            bbox = Some(match bbox {
+                None => (p.x, p.y, p.x, p.y),
+                Some((x0, y0, x1, y1)) => (x0.min(p.x), y0.min(p.y), x1.max(p.x), y1.max(p.y)),
+            });
+        }
+    }
+    bbox
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(content: &str, w: u32, h: u32) -> Rgb {
+        Interp::new(w, h).run(content.as_bytes()).expect("run")
+    }
+
+    #[test]
+    fn fill_rect_rgb() {
+        let img = run("1 0 0 rg 0 0 10 10 re f", 20, 20);
+        assert_eq!(img.pixel(5, 5), [255, 0, 0]);
+        assert_eq!(img.pixel(15, 15), [255, 255, 255]);
+    }
+
+    #[test]
+    fn gray_fill() {
+        let img = run("0.5 g 0 0 10 10 re f", 20, 20);
+        assert_eq!(img.pixel(5, 5), [128, 128, 128]);
+    }
+
+    #[test]
+    fn ctm_translate_shifts() {
+        let img = run("1 0 0 1 10 10 cm 0 0 5 5 re f", 20, 20);
+        assert_eq!(img.pixel(12, 12), [0, 0, 0]); // inside shifted rect
+        assert_eq!(img.pixel(2, 2), [255, 255, 255]); // original spot empty
+    }
+
+    #[test]
+    fn clip_restricts_painting() {
+        let img = run("0 0 5 5 re W n 0 0 20 20 re f", 20, 20);
+        assert_eq!(img.pixel(2, 2), [0, 0, 0]); // inside clip
+        assert_eq!(img.pixel(7, 7), [255, 255, 255]); // outside clip
+    }
+
+    #[test]
+    fn q_q_restores_state() {
+        let img = run("q 1 0 0 1 10 0 cm Q 0 0 5 5 re f", 20, 20);
+        assert_eq!(img.pixel(2, 2), [0, 0, 0]); // translation undone
+        assert_eq!(img.pixel(12, 2), [255, 255, 255]);
+    }
+
+    #[test]
+    fn malformed_content_is_tolerated() {
+        // `@ # $ &` are not valid tokens; the parser must skip them and keep
+        // painting. (`%` starts a PDF comment — correctly not used here.)
+        let img = run("1 0 0 rg re f @ # $ & 0 0 5 5 re f", 20, 20);
+        assert_eq!(img.pixel(2, 2), [255, 0, 0]);
+    }
+}

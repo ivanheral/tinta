@@ -18,6 +18,7 @@ pub mod error;
 pub mod file;
 pub mod lex;
 pub mod pages;
+pub mod raster;
 pub mod store;
 pub mod xref;
 
