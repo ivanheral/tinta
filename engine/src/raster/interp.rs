@@ -569,14 +569,13 @@ impl Interp {
         self.clip_bbox = Some(region);
     }
 
-    /// Intersect a coverage buffer with the accumulated clip mask. `cov`
-    /// arrives already bounded to the clip region (render_region), so only
-    /// the region needs the AND — everything outside is already zero.
-    fn apply_clips(&self, cov: &[u8]) -> Vec<u8> {
+    /// Intersect a coverage buffer with the accumulated clip mask, in place.
+    /// `cov` arrives already bounded to the clip region (render_region), so
+    /// only the region needs the AND — everything outside is already zero.
+    fn apply_clips(&self, cov: &mut [u8]) {
         let Some(mask) = self.clip_mask.as_ref() else {
-            return cov.to_vec();
+            return;
         };
-        let mut out = cov.to_vec();
         let (rx0, ry0, rx1, ry1) =
             self.clip_bbox
                 .unwrap_or((0.0, 0.0, self.width as f64, self.height as f64));
@@ -588,10 +587,9 @@ impl Interp {
             let base = y * self.width as usize;
             for x in x0..x1 {
                 let i = base + x;
-                out[i] = ((out[i] as u32 * mask[i] as u32) / 255) as u8;
+                cov[i] = ((cov[i] as u32 * mask[i] as u32) / 255) as u8;
             }
         }
-        out
     }
 
     /// Sub-pixel dash duty cycle (subsystem H, v1): when the dash pattern is
@@ -599,21 +597,21 @@ impl Interp {
     /// fraction of the pattern instead of individual dashes — the visible
     /// tone of a guiones-style line (1e-6 pt dashes) is the duty, not the
     /// dashes. Coarse patterns (>= 1 px period) keep v1's solid stroke.
-    fn apply_dash_duty(&self, cov: &[u8]) -> Vec<u8> {
+    fn apply_dash_duty(&self, cov: &mut [u8]) {
         if self.gs.dash.is_empty() {
-            return cov.to_vec();
+            return;
         }
         let period: f64 = self.gs.dash.iter().sum();
         if !(period.is_finite() && period > 0.0) || period * self.gs.ctm.scale() >= 1.0 {
-            return cov.to_vec();
+            return;
         }
         // Even indices of the pattern paint; phase is ignored in v1 (exact
         // for phase 0 and segments many periods long — the arena case).
         let on: f64 = self.gs.dash.iter().step_by(2).sum();
         let duty = (on / period).clamp(0.0, 1.0);
-        cov.iter()
-            .map(|c| ((*c as f64) * duty).round() as u8)
-            .collect()
+        for c in cov.iter_mut() {
+            *c = ((*c as f64) * duty).round() as u8;
+        }
     }
 
     fn paint(&mut self, out: &mut Rgb, mode: PaintMode) {
@@ -629,38 +627,34 @@ impl Interp {
             PaintMode::Fill(rule) => {
                 // Paint only inside the active clip region — outside it is
                 // masked away, so cebolla's full-page fills stay O(bbox).
-                let cov = render_region(&device, self.width, self.height, rule, self.clip_bbox);
-                let cov = self.apply_clips(cov.coverage());
-                self.composite(out, &cov, self.gs.fill.rgb());
+                // Coverage is mutated in place (no per-paint buffer copy).
+                let mut raster = render_region(&device, self.width, self.height, rule, self.clip_bbox);
+                self.apply_clips(raster.coverage_mut());
+                self.composite(out, raster.coverage(), self.gs.fill.rgb());
             }
             PaintMode::Stroke => {
                 let stroked = self.stroke_polys(&device);
-                let cov = render_region(
-                    &stroked,
-                    self.width,
-                    self.height,
-                    FillRule::Nonzero,
-                    self.clip_bbox,
-                );
-                let cov = self.apply_clips(cov.coverage());
-                let cov = self.apply_dash_duty(&cov);
-                self.composite(out, &cov, self.gs.stroke.rgb());
+                let mut raster =
+                    render_region(&stroked, self.width, self.height, FillRule::Nonzero, self.clip_bbox);
+                self.apply_clips(raster.coverage_mut());
+                self.apply_dash_duty(raster.coverage_mut());
+                self.composite(out, raster.coverage(), self.gs.stroke.rgb());
             }
             PaintMode::FillStroke(rule) => {
-                let cov = render_region(&device, self.width, self.height, rule, self.clip_bbox);
-                let cov = self.apply_clips(cov.coverage());
-                self.composite(out, &cov, self.gs.fill.rgb());
+                let mut raster = render_region(&device, self.width, self.height, rule, self.clip_bbox);
+                self.apply_clips(raster.coverage_mut());
+                self.composite(out, raster.coverage(), self.gs.fill.rgb());
                 let stroked = self.stroke_polys(&device);
-                let cov = render_region(
+                let mut raster = render_region(
                     &stroked,
                     self.width,
                     self.height,
                     FillRule::Nonzero,
                     self.clip_bbox,
                 );
-                let cov = self.apply_clips(cov.coverage());
-                let cov = self.apply_dash_duty(&cov);
-                self.composite(out, &cov, self.gs.stroke.rgb());
+                self.apply_clips(raster.coverage_mut());
+                self.apply_dash_duty(raster.coverage_mut());
+                self.composite(out, raster.coverage(), self.gs.stroke.rgb());
             }
         }
         self.path.clear();

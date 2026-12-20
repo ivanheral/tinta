@@ -67,6 +67,10 @@ impl Raster {
         &self.cov
     }
 
+    pub fn coverage_mut(&mut self) -> &mut [u8] {
+        &mut self.cov
+    }
+
     pub fn coverage_at(&self, x: u32, y: u32) -> u8 {
         if x >= self.width || y >= self.height {
             return 0;

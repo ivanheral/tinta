@@ -1,98 +1,98 @@
 {
- "timestamp": "2026-12-20T14:23:38+0100",
- "git": "3ad86ea",
+ "timestamp": "2026-12-20T15:21:26+0100",
+ "git": "684c100",
  "lado": 1000,
  "limite": 300,
  "semilla": 860008013,
  "resultados": {
   "fractal/portada/1": {
    "estado": "limite",
-   "real": 300.033,
-   "rss": 45486080,
-   "cpu": 263.734
+   "real": 300.064,
+   "rss": 44957696,
+   "cpu": 273.25
   },
   "gigapixel/portada/1": {
    "estado": "ok",
-   "real": 74.809,
-   "rss": 7227392000,
-   "cpu": 48.562
+   "real": 166.157,
+   "rss": 6299877376,
+   "cpu": 63.156
   },
   "abismo/portada/1": {
    "estado": "ok",
-   "real": 27.225,
-   "rss": 1307844608,
-   "cpu": 24.312
+   "real": 25.213,
+   "rss": 1307308032,
+   "cpu": 22.781
   },
   "malla/portada/1": {
    "estado": "ok",
-   "real": 24.646,
-   "rss": 1029791744,
-   "cpu": 21.406
+   "real": 21.46,
+   "rss": 1029885952,
+   "cpu": 20.281
   },
   "infinito/portada/1": {
    "estado": "ok",
-   "real": 1.671,
-   "rss": 789917696,
-   "cpu": 1.0
+   "real": 1.615,
+   "rss": 781578240,
+   "cpu": 0.953
   },
   "babel/portada/1": {
    "estado": "ok",
-   "real": 0.138,
-   "rss": 19210240,
-   "cpu": 0.047
+   "real": 0.128,
+   "rss": 19394560,
+   "cpu": 0.062
   },
   "oraculo/portada/1": {
    "estado": "ok",
-   "real": 68.136,
-   "rss": 23150592,
-   "cpu": 61.531
+   "real": 61.788,
+   "rss": 23003136,
+   "cpu": 58.859
   },
   "firmamento/portada/1": {
-   "estado": "error",
-   "real": 6.024,
-   "rss": 25542656,
-   "cpu": 4.875
+   "estado": "ok",
+   "real": 187.427,
+   "rss": 27783168,
+   "cpu": 179.734
   },
   "enigma/portada/1": {
-   "estado": "error",
-   "real": 202.754,
-   "rss": 35667968,
-   "cpu": 177.859
+   "estado": "ok",
+   "real": 294.826,
+   "rss": 36511744,
+   "cpu": 279.859
   },
   "guiones/portada/1": {
    "estado": "ok",
-   "real": 6.902,
-   "rss": 20467712,
-   "cpu": 5.312
+   "real": 8.769,
+   "rss": 21602304,
+   "cpu": 8.391
   },
   "ovillo/portada/1": {
-   "estado": "error",
-   "real": 1.181,
-   "rss": 222298112,
-   "cpu": 1.062
+   "estado": "ok",
+   "real": 13.583,
+   "rss": 221884416,
+   "cpu": 13.141
   },
   "cebolla/portada/1": {
    "estado": "limite",
-   "real": 300.037,
-   "rss": 171458560,
-   "cpu": 271.812
+   "real": 300.032,
+   "rss": 171712512,
+   "cpu": 281.016
   },
   "infinito/aleatoria/982335": {
-   "estado": "limite",
-   "real": 300.08,
-   "rss": 831983616,
-   "cpu": 286.641
+   "estado": "ok",
+   "real": 15.54,
+   "rss": 956137472,
+   "cpu": 14.453
   },
   "infinito/honda/999999": {
-   "estado": "limite",
-   "real": 300.056,
-   "rss": 835149824,
-   "cpu": 266.875
+   "estado": "ok",
+   "real": 16.587,
+   "rss": 958197760,
+   "cpu": 15.094
   },
   "babel/zoom/2": {
    "estado": "ok",
-   "real": 0.14,
-   "rss": 19046400,
+   "real": 0.138,
+   "rss": 19636224,
    "cpu": 0.031
   }
  }
