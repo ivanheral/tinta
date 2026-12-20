@@ -116,18 +116,6 @@ impl Default for GState {
     }
 }
 
-/// Clip entry: subpaths in user space + rule + accumulated bounding box
-/// (`active_clip_bbox` — subsystem K shrinks masks against this).
-#[derive(Clone)]
-struct Clip {
-    paths: Vec<SubPath>,
-    rule: FillRule,
-    /// Accumulated clip bounding box — subsystem K (cebolla) shrinks masks
-    /// against this; v1 stores it for that increment.
-    #[allow(dead_code)]
-    bbox: Option<(f64, f64, f64, f64)>,
-}
-
 /// What a painting operator does.
 #[derive(Clone, Copy)]
 enum PaintMode {
@@ -167,12 +155,22 @@ impl Rgb {
     }
 }
 
+/// Saved clip state (accumulated mask + region), for `q`/`Q` snapshots.
+type ClipSnapshot = (Option<Vec<u8>>, Option<(f64, f64, f64, f64)>);
+
 pub struct Interp {
     width: u32,
     height: u32,
     gs: GState,
     stack: Vec<GState>,
-    clips: Vec<Clip>,
+    /// Accumulated clip coverage: the intersection of every active `W`
+    /// (subsystem K, v1 — one full-page mask instead of re-rendering each
+    /// clip path per paint; cebolla's 100k clips stay linear).
+    clip_mask: Option<Vec<u8>>,
+    /// Device-space bbox of `clip_mask`; pixels outside are clipped out.
+    clip_bbox: Option<(f64, f64, f64, f64)>,
+    /// (mask, bbox) snapshots saved by `q`, restored by `Q`.
+    clip_stack: Vec<ClipSnapshot>,
     /// Current subpath being built (user space).
     path: Vec<Point>,
     /// Completed subpaths of the current path.
@@ -189,7 +187,9 @@ impl Interp {
             height,
             gs: GState::default(),
             stack: Vec::new(),
-            clips: Vec::new(),
+            clip_mask: None,
+            clip_bbox: None,
+            clip_stack: Vec::new(),
             path: Vec::new(),
             subs: Vec::new(),
             last_c1: None,
@@ -322,12 +322,11 @@ impl Interp {
                     FillRule::EvenOdd
                 };
                 self.flush_sub();
-                let bbox = subpath_bbox(&self.subs);
-                self.clips.push(Clip {
-                    paths: std::mem::take(&mut self.subs),
-                    rule,
-                    bbox,
-                });
+                let device = self.transform_subs(&self.subs);
+                self.subs.clear();
+                if !device.is_empty() {
+                    self.push_clip(&device, rule);
+                }
                 self.path.clear();
             }
             b"n" => {
@@ -356,13 +355,18 @@ impl Interp {
             b"B*" => self.paint(out, PaintMode::FillStroke(FillRule::EvenOdd)),
             b"b" => self.paint(out, PaintMode::FillStroke(FillRule::Nonzero)),
             b"b*" => self.paint(out, PaintMode::FillStroke(FillRule::EvenOdd)),
-            b"q" => self.stack.push(self.gs.clone()),
+            b"q" => {
+                self.stack.push(self.gs.clone());
+                self.clip_stack
+                    .push((self.clip_mask.take(), self.clip_bbox));
+            }
             b"Q" => {
                 if let Some(gs) = self.stack.pop() {
                     self.gs = gs;
                 }
-                if !self.clips.is_empty() {
-                    self.clips.pop();
+                if let Some((mask, bbox)) = self.clip_stack.pop() {
+                    self.clip_mask = mask;
+                    self.clip_bbox = bbox;
                 }
             }
             b"cm" => {
@@ -500,21 +504,93 @@ impl Interp {
         self.transform_subs(&self.subs)
     }
 
-    /// Intersect a coverage buffer with every active clip (v1: full masks;
-    /// subsystem K makes this incremental over `active_clip_bbox`).
-    fn apply_clips(&self, cov: &[u8]) -> Vec<u8> {
-        if self.clips.is_empty() {
-            return cov.to_vec();
-        }
-        let mut out = cov.to_vec();
-        for clip in &self.clips {
-            if clip.paths.is_empty() {
-                continue;
+    /// Device-space pixel region of a subpath set, floored/ceiled to the
+    /// page. An empty/degenerate region clips everything out.
+    fn clip_region(&self, device: &[SubPath]) -> (f64, f64, f64, f64) {
+        match subpath_bbox(device) {
+            Some((x0, y0, x1, y1)) => {
+                let rx0 = x0.floor().max(0.0);
+                let ry0 = y0.floor().max(0.0);
+                let rx1 = x1.ceil().min(self.width as f64);
+                let ry1 = y1.ceil().min(self.height as f64);
+                if rx1 > rx0 && ry1 > ry0 {
+                    (rx0, ry0, rx1, ry1)
+                } else {
+                    (0.0, 0.0, 0.0, 0.0)
+                }
             }
-            let device = self.transform_subs(&clip.paths);
-            let mask = render(&device, self.width, self.height, clip.rule);
-            for (o, m) in out.iter_mut().zip(mask.coverage()) {
-                *o = ((*o as u32 * *m as u32) / 255) as u8;
+            None => (0.0, 0.0, self.width as f64, self.height as f64),
+        }
+    }
+
+    /// Intersect a new clip path into the accumulated mask (subsystem K, v1:
+    /// full renders + bbox-limited intersection — cebolla's shrinking circles
+    /// make later clips cheap; no clip path is ever re-rendered per paint).
+    fn push_clip(&mut self, device: &[SubPath], rule: FillRule) {
+        let mask = render(device, self.width, self.height, rule);
+        let new_region = self.clip_region(device);
+        let region = match self.clip_bbox {
+            Some(a) => (
+                a.0.max(new_region.0),
+                a.1.max(new_region.1),
+                a.2.min(new_region.2),
+                a.3.min(new_region.3),
+            ),
+            None => new_region,
+        };
+        match self.clip_mask.as_mut() {
+            None => {
+                // First clip: the new mask, zeroed outside its region.
+                let mut acc = mask.coverage().to_vec();
+                zero_outside(&mut acc, self.width, self.height, new_region);
+                self.clip_mask = Some(acc);
+            }
+            Some(acc) => {
+                // Zero the old region's pixels the new path does not cover.
+                if let Some(old) = self.clip_bbox {
+                    zero_between(acc, self.width, old, new_region);
+                }
+                // AND within the intersection region.
+                let x0 = region.0 as usize;
+                let y0 = region.1 as usize;
+                let x1 = (region.2 as usize).min(self.width as usize);
+                let y1 = (region.3 as usize).min(self.height as usize);
+                for y in y0..y1 {
+                    let base = y * self.width as usize;
+                    for x in x0..x1 {
+                        let i = base + x;
+                        acc[i] = ((acc[i] as u32 * mask.coverage()[i] as u32) / 255) as u8;
+                    }
+                }
+            }
+        }
+        self.clip_bbox = Some(region);
+    }
+
+    /// Intersect a coverage buffer with the accumulated clip mask.
+    fn apply_clips(&self, cov: &[u8]) -> Vec<u8> {
+        let Some(mask) = self.clip_mask.as_ref() else {
+            return cov.to_vec();
+        };
+        let mut out = cov.to_vec();
+        let (rx0, ry0, rx1, ry1) =
+            self.clip_bbox
+                .unwrap_or((0.0, 0.0, self.width as f64, self.height as f64));
+        let x0 = rx0 as usize;
+        let y0 = ry0 as usize;
+        let x1 = (rx1 as usize).min(self.width as usize);
+        let y1 = (ry1 as usize).min(self.height as usize);
+        for y in 0..self.height as usize {
+            let base = y * self.width as usize;
+            let row = &mut out[base..base + self.width as usize];
+            if y < y0 || y >= y1 {
+                row.fill(0);
+            } else {
+                row[..x0].fill(0);
+                row[x1..].fill(0);
+                for x in x0..x1 {
+                    row[x] = ((row[x] as u32 * mask[base + x] as u32) / 255) as u8;
+                }
             }
         }
         out
@@ -697,6 +773,52 @@ fn subpath_bbox(subs: &[SubPath]) -> Option<(f64, f64, f64, f64)> {
     bbox
 }
 
+/// Zero everything outside `region` in `acc` (row by row).
+fn zero_outside(acc: &mut [u8], w: u32, h: u32, region: (f64, f64, f64, f64)) {
+    let (rx0, ry0, rx1, ry1) = region;
+    let x0 = rx0 as usize;
+    let y0 = ry0 as usize;
+    let x1 = (rx1 as usize).min(w as usize);
+    let y1 = (ry1 as usize).min(h as usize);
+    for y in 0..h as usize {
+        let base = y * w as usize;
+        let row = &mut acc[base..base + w as usize];
+        if y < y0 || y >= y1 {
+            row.fill(0);
+        } else {
+            row[..x0].fill(0);
+            row[x1..].fill(0);
+        }
+    }
+}
+
+/// Zero the pixels of `acc` inside `old` but outside `new` (region shrink).
+fn zero_between(acc: &mut [u8], w: u32, old: (f64, f64, f64, f64), new: (f64, f64, f64, f64)) {
+    let (ox0, oy0, ox1, oy1) = old;
+    let (nx0, ny0, nx1, ny1) = new;
+    let h = acc.len() / w as usize;
+    let ox0 = ox0 as usize;
+    let oy0 = oy0 as usize;
+    let ox1 = (ox1 as usize).min(w as usize);
+    let oy1 = (oy1 as usize).min(h);
+    for y in oy0..oy1 {
+        let base = y * w as usize;
+        let row = &mut acc[base..base + w as usize];
+        if (y as f64) < ny0 || (y as f64) >= ny1 {
+            row[ox0..ox1].fill(0);
+        } else {
+            let a = (nx0 as usize).clamp(ox0, ox1);
+            let b = (nx1 as usize).clamp(ox0, ox1);
+            if a > ox0 {
+                row[ox0..a].fill(0);
+            }
+            if b < ox1 {
+                row[b..ox1].fill(0);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -730,6 +852,24 @@ mod tests {
         let img = run("0 0 5 5 re W n 0 0 20 20 re f", 20, 20);
         assert_eq!(img.pixel(2, 2), [0, 0, 0]); // inside clip
         assert_eq!(img.pixel(7, 7), [255, 255, 255]); // outside clip
+    }
+
+    #[test]
+    fn stacked_clips_intersect() {
+        // cebolla shape: W without Q accumulates — the clip is the
+        // intersection of all paths (x∈[0,10) ∩ x∈[5,15) = x∈[5,10)).
+        let img = run("0 0 10 20 re W n 5 0 10 20 re W n 0 0 20 20 re f", 20, 20);
+        assert_eq!(img.pixel(2, 2), [255, 255, 255]); // in first clip only
+        assert_eq!(img.pixel(7, 2), [0, 0, 0]); // in the intersection
+        assert_eq!(img.pixel(12, 2), [255, 255, 255]); // in second clip only
+    }
+
+    #[test]
+    fn q_q_restores_clip() {
+        // Q restores the clip state saved by q: the inner clip disappears.
+        let img = run("0 0 20 20 re W n q 0 0 5 5 re W n Q 0 0 20 20 re f", 20, 20);
+        assert_eq!(img.pixel(12, 12), [0, 0, 0]); // would be white under the inner clip
+        assert_eq!(img.pixel(2, 2), [0, 0, 0]);
     }
 
     #[test]
