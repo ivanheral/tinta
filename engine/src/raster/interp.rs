@@ -628,20 +628,27 @@ impl Interp {
                 // Paint only inside the active clip region — outside it is
                 // masked away, so cebolla's full-page fills stay O(bbox).
                 // Coverage is mutated in place (no per-paint buffer copy).
-                let mut raster = render_region(&device, self.width, self.height, rule, self.clip_bbox);
+                let mut raster =
+                    render_region(&device, self.width, self.height, rule, self.clip_bbox);
                 self.apply_clips(raster.coverage_mut());
                 self.composite(out, raster.coverage(), self.gs.fill.rgb());
             }
             PaintMode::Stroke => {
                 let stroked = self.stroke_polys(&device);
-                let mut raster =
-                    render_region(&stroked, self.width, self.height, FillRule::Nonzero, self.clip_bbox);
+                let mut raster = render_region(
+                    &stroked,
+                    self.width,
+                    self.height,
+                    FillRule::Nonzero,
+                    self.clip_bbox,
+                );
                 self.apply_clips(raster.coverage_mut());
                 self.apply_dash_duty(raster.coverage_mut());
                 self.composite(out, raster.coverage(), self.gs.stroke.rgb());
             }
             PaintMode::FillStroke(rule) => {
-                let mut raster = render_region(&device, self.width, self.height, rule, self.clip_bbox);
+                let mut raster =
+                    render_region(&device, self.width, self.height, rule, self.clip_bbox);
                 self.apply_clips(raster.coverage_mut());
                 self.composite(out, raster.coverage(), self.gs.fill.rgb());
                 let stroked = self.stroke_polys(&device);
