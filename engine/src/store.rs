@@ -143,10 +143,7 @@ impl<'a> Store<'a> {
         };
         let dict: Dict = dict.clone();
         let n = dict.get_int(b"N").filter(|n| *n >= 0).unwrap_or(0) as usize;
-        let first = dict
-            .get_int(b"First")
-            .filter(|f| *f >= 0)
-            .unwrap_or(0) as usize;
+        let first = dict.get_int(b"First").filter(|f| *f >= 0).unwrap_or(0) as usize;
         let raw = if matches!(dict.get(b"Filter"), Some(Val::Name(name)) if &**name == b"FlateDecode")
         {
             decompress::flate_limited(data, 256 * 1024 * 1024)?
