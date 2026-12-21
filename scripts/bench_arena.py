@@ -158,9 +158,11 @@ def medir_uno(bin_tinta: str, fichero: str, prefijo: str, pags, lado: int, limit
 
 
 def tiempo_paso(r):
-    """Tiempo del paso 'pagina' medido por tinta (el que reporta la arena)."""
+    """Tiempo del paso 'pagina' medido por tinta (el que reporta la arena).
+    Un paso de error no lleva 's' (tinta emite {"paso":"pagina","error":...}),
+    así que se lee con .get para no reventar al formatear."""
     p = next((p for p in r["pasos"] if p["paso"] == "pagina"), None)
-    return p["s"] if p else None
+    return p.get("s") if p else None
 
 
 def python_ppm(ruta: str):
