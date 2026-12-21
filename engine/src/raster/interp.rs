@@ -14,6 +14,7 @@ use super::{render_region, row_bands, FillRule, Point, SubPath};
 use crate::error::{Error, Result};
 use crate::lex::{Parser, Val};
 use crate::shade::Shading;
+use crate::xobject::XObject;
 use fearless_simd::{f64x4, SimdBase};
 use std::sync::Arc;
 
@@ -168,6 +169,11 @@ type ClipSnapshot = (Option<Arc<[u8]>>, Option<(f64, f64, f64, f64)>);
 /// `q` are no-ops (their matching `Q` still pops what was saved).
 const Q_DEPTH_CAP: usize = 4096;
 
+/// Cap on Form-XObject `Do` recursion depth. A self-referencing XObject must
+/// not loop forever or overflow the (recursive) `run_into` stack; beyond the
+/// cap `Do` errors so the caller falls back to MuPDF.
+const XOBJ_DEPTH_CAP: usize = 32;
+
 pub struct Interp {
     width: u32,
     height: u32,
@@ -188,6 +194,11 @@ pub struct Interp {
     subs: Vec<SubPath>,
     /// The page's resolved shadings (owned; `sh` looks them up by name).
     shadings: Vec<Shading>,
+    /// The page's resolved Form XObjects. Shared via `Arc` so nested `Do`
+    /// recursion reuses them without deep-cloning content per level.
+    xobjects: Arc<Vec<XObject>>,
+    /// Current Form-XObject `Do` recursion depth (capped, see `XOBJ_DEPTH_CAP`).
+    xobj_depth: usize,
     /// First hard failure (unsupported shading): `run` propagates it so the
     /// caller can fall back to MuPDF. Tolerant skips never set this.
     err: Option<Error>,
@@ -206,6 +217,8 @@ impl Interp {
             path: Vec::new(),
             subs: Vec::new(),
             shadings: Vec::new(),
+            xobjects: Arc::new(Vec::new()),
+            xobj_depth: 0,
             err: None,
         }
     }
@@ -227,16 +240,30 @@ impl Interp {
         s
     }
 
+    /// Attach the page's resolved Form XObjects for recursive `Do` rendering.
+    pub fn with_xobjects(mut self, xobjects: Vec<XObject>) -> Self {
+        self.xobjects = Arc::new(xobjects);
+        self
+    }
+
     /// Interpret a content stream into an RGB image. Tolerant: unknown or
     /// malformed operators are skipped.
     pub fn run(&mut self, content: &[u8]) -> Result<Rgb> {
         let mut out = Rgb::new(self.width, self.height);
+        self.run_into(content, &mut out)?;
+        Ok(out)
+    }
+
+    /// Interpret `content` painting directly into the caller's framebuffer
+    /// `out`. Nested `Do` recursion reuses this so a Form XObject paints into
+    /// the page buffer in device space — no intermediate buffer, no blit.
+    fn run_into(&mut self, content: &[u8], out: &mut Rgb) -> Result<()> {
         let mut parser = Parser::new(content);
         let mut args: Vec<Val<'_>> = Vec::new();
         while let Some(v) = parser.next_val() {
             match v {
                 Val::Op(op) => {
-                    self.dispatch(&op, &args, &mut out);
+                    self.dispatch(&op, &args, out);
                     args.clear();
                     if self.err.is_some() {
                         break; // hard failure: stop parsing, fall back to MuPDF
@@ -245,10 +272,10 @@ impl Interp {
                 other => args.push(other),
             }
         }
-        if let Some(e) = self.err.take() {
-            return Err(e);
+        match self.err.take() {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
-        Ok(out)
     }
 
     fn num(&self, args: &[Val], i: usize) -> Option<f64> {
@@ -530,8 +557,9 @@ impl Interp {
             // XObjects, transparency, marked content): hard error so the
             // caller falls back to MuPDF instead of rendering a blank page.
             b"BT" | b"ET" | b"Tf" | b"Td" | b"TD" | b"Tm" | b"T*" | b"Tj" | b"TJ" | b"'"
-            | b"\"" | b"BI" | b"ID" | b"EI" | b"Do" | b"BDC" | b"BMC" | b"EMC" | b"BX" | b"EX"
-            | b"MP" | b"DP" | b"gs" => self.unsupported(op),
+            | b"\"" | b"BI" | b"ID" | b"EI" | b"BDC" | b"BMC" | b"EMC" | b"BX" | b"EX" | b"MP"
+            | b"DP" | b"gs" => self.unsupported(op),
+            b"Do" => self.op_do(args, out),
             b"sh" => self.op_sh(args, out),
             _ => {}
         }
@@ -546,6 +574,56 @@ impl Interp {
                 "unsupported content feature: {}",
                 String::from_utf8_lossy(op)
             )));
+        }
+    }
+
+    /// `Do`: paint a resolved Form XObject by recursing into its content with
+    /// a nested interpreter that shares this framebuffer. XObject space maps
+    /// to user space via its `/Matrix` and to device via the current CTM (the
+    /// same `CTM x Matrix` composition as `sh`). Image XObjects, transparency
+    /// groups and unknown names are absent from `xobjects`, so they error and
+    /// the caller falls back to MuPDF — never a blank paint.
+    fn op_do(&mut self, args: &[Val], out: &mut Rgb) {
+        let Some(Val::Name(name)) = args.first() else {
+            self.unsupported(b"Do");
+            return;
+        };
+        let name: &[u8] = name;
+        let Some(xo) = self.xobjects.iter().find(|x| x.name.as_slice() == name) else {
+            self.unsupported(b"Do");
+            return;
+        };
+        if self.xobj_depth >= XOBJ_DEPTH_CAP {
+            self.unsupported(b"Do");
+            return;
+        }
+        // CTM x Matrix (`then` puts its argument on the left, as in `op_sh`).
+        let ctm = Ctm(xo.matrix).then(self.gs.ctm);
+        let mut nested = Interp {
+            width: self.width,
+            height: self.height,
+            gs: GState {
+                ctm,
+                ..self.gs.clone()
+            },
+            stack: Vec::new(),
+            clip_mask: self.clip_mask.clone(),
+            clip_bbox: self.clip_bbox,
+            clip_stack: Vec::new(),
+            path: Vec::new(),
+            subs: Vec::new(),
+            // Inherit the page's shadings too: a Form XObject that paints a
+            // shading (`sh`) resolves it against the page resources, same as
+            // the top-level interpreter.
+            shadings: self.shadings.clone(),
+            xobjects: self.xobjects.clone(),
+            xobj_depth: self.xobj_depth + 1,
+            err: None,
+        };
+        if let Err(e) = nested.run_into(&xo.content, out) {
+            if self.err.is_none() {
+                self.err = Some(e);
+            }
         }
     }
 
@@ -1610,5 +1688,71 @@ mod tests {
         assert!(Interp::new(20, 20).run(b"gs").is_err());
         // Garbage tokens are still tolerated (skip, keep painting).
         assert!(Interp::new(20, 20).run(b"1 0 0 rg 0 0 5 5 re f @@").is_ok());
+    }
+
+    fn test_xobject(name: &[u8], content: &[u8], matrix: [f64; 6]) -> crate::xobject::XObject {
+        crate::xobject::XObject {
+            name: name.to_vec(),
+            content: content.to_vec(),
+            bbox: [0.0, 0.0, 10.0, 10.0],
+            matrix,
+        }
+    }
+
+    #[test]
+    fn do_paints_form_xobject() {
+        // A Form XObject drawing a red rect; the page invokes it with `Do`.
+        let xo = test_xobject(
+            b"Fx",
+            b"1 0 0 rg 0 0 10 10 re f",
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        );
+        let img = Interp::new(20, 20)
+            .with_xobjects(vec![xo])
+            .run(b"/Fx Do")
+            .expect("run");
+        assert_eq!(img.pixel(5, 5), [255, 0, 0]); // inside the XObject rect
+        assert_eq!(img.pixel(15, 15), [255, 255, 255]); // outside
+    }
+
+    #[test]
+    fn do_xobject_matrix_translates() {
+        // The XObject /Matrix maps its space to user space: a translate(5,5)
+        // moves the rect to device (5,5)-(15,15).
+        let xo = test_xobject(b"Fx", b"0 0 10 10 re f", [1.0, 0.0, 0.0, 1.0, 5.0, 5.0]);
+        let img = Interp::new(20, 20)
+            .with_xobjects(vec![xo])
+            .run(b"/Fx Do")
+            .expect("run");
+        assert_eq!(img.pixel(7, 7), [0, 0, 0]); // inside the translated rect
+        assert_eq!(img.pixel(2, 2), [255, 255, 255]); // outside
+    }
+
+    #[test]
+    fn do_nested_xobject_recurses() {
+        // The outer XObject invokes an inner one; both share the page's
+        // resolved XObjects, so the nested `Do` finds `Inner`.
+        let inner = test_xobject(
+            b"Inner",
+            b"1 0 0 rg 0 0 5 5 re f",
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        );
+        let outer = test_xobject(b"Outer", b"/Inner Do", [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let img = Interp::new(20, 20)
+            .with_xobjects(vec![outer, inner])
+            .run(b"/Outer Do")
+            .expect("run");
+        assert_eq!(img.pixel(2, 2), [255, 0, 0]); // inner red rect via nested Do
+    }
+
+    #[test]
+    fn do_recursion_depth_capped() {
+        // A self-referencing XObject must not loop forever: past the depth
+        // cap `Do` errors (MuPDF fallback) instead of hanging / overflowing.
+        let xo = test_xobject(b"Loop", b"/Loop Do", [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        assert!(Interp::new(20, 20)
+            .with_xobjects(vec![xo])
+            .run(b"/Loop Do")
+            .is_err());
     }
 }

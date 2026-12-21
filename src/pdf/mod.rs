@@ -279,10 +279,12 @@ impl PdfDoc {
         }
         let content = engine.page_contents(index as u64)?;
         let shadings = engine.page_shadings(index as u64)?;
+        let xobjects = engine.page_xobjects(index as u64)?;
         // Pass the user→device matrix straight to the interpreter (no ASCII
         // `cm` serialization, no content-stream copy).
         let img =
             tinta_engine::raster::interp::Interp::with_initial_ctm(w_px, h_px, &shadings, mat)
+                .with_xobjects(xobjects)
                 .run(&content)?;
         Ok((img.data, img.width, img.height))
     }

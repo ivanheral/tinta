@@ -22,6 +22,7 @@ pub mod pages;
 pub mod raster;
 pub mod shade;
 pub mod store;
+pub mod xobject;
 pub mod xref;
 
 use std::cell::RefCell;
@@ -102,6 +103,15 @@ impl Doc {
         let store = self.store();
         let obj = pages::page_obj(&store, idx)?;
         shade::page_shadings(&store, obj)
+    }
+
+    /// The page's `/Resources/XObject` entries of subtype `/Form` (no
+    /// `/Group`), resolved for recursive `Do` rendering. Image XObjects and
+    /// transparency groups are omitted — `Do` on them falls back to MuPDF.
+    pub fn page_xobjects(&self, idx: u64) -> Result<Vec<xobject::XObject>> {
+        let store = self.store();
+        let obj = pages::page_obj(&store, idx)?;
+        xobject::page_xobjects(&store, obj)
     }
 }
 

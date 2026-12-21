@@ -474,6 +474,94 @@ fn page_contents_extracts_streams() {
     ];
     std::fs::write(&path, build_table_pdf(&objects, 1)).unwrap();
     let doc = Doc::open(&path).unwrap();
-    assert_eq!(doc.page_contents(0).unwrap(), raw_a.to_vec());
+    assert_eq!(doc.page_contents(0).unwrap(), raw_a);
+    std::fs::remove_file(&path).ok();
+}
+
+/// A page whose `/Resources` declares a Form XObject invoked by `Do`:
+/// `page_xobjects` resolves it (name, `/BBox`, default `/Matrix`, decoded
+/// content). Image XObjects would be skipped — only `/Form` is returned.
+#[test]
+fn form_xobject_resolves() {
+    let xobj_body = b"1 0 0 rg 0 0 10 10 re f";
+    let mut fx = format!(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length {} >>\nstream\n",
+        xobj_body.len()
+    )
+    .into_bytes();
+    fx.extend_from_slice(xobj_body);
+    fx.extend_from_slice(b"\nendstream");
+    let content_body = b"/Fx Do";
+    let mut contents = format!("<< /Length {} >>\nstream\n", content_body.len()).into_bytes();
+    contents.extend_from_slice(content_body);
+    contents.extend_from_slice(b"\nendstream");
+    let objects = vec![
+        (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+        (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+        (
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 20] /Resources << /XObject << /Fx 4 0 R >> >> /Contents 5 0 R >>"
+                .to_vec(),
+        ),
+        (4, fx),
+        (5, contents),
+    ];
+    let path = tmp_path("xobj");
+    std::fs::write(&path, build_table_pdf(&objects, 1)).unwrap();
+    let doc = Doc::open(&path).unwrap();
+    let xobjects = doc.page_xobjects(0).unwrap();
+    assert_eq!(xobjects.len(), 1);
+    assert_eq!(xobjects[0].name, b"Fx");
+    assert_eq!(xobjects[0].bbox, [0.0, 0.0, 10.0, 10.0]);
+    // /Matrix absent -> identity.
+    assert_eq!(xobjects[0].matrix, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    assert_eq!(xobjects[0].content, xobj_body);
+    std::fs::remove_file(&path).ok();
+}
+
+/// End-to-end: resolve the page's XObjects and render through the engine's
+/// interpreter with the page's user->device matrix (y flip, exactly as
+/// `render_engine_rgb` builds it); the `Do`-invoked red rect lands right.
+#[test]
+fn form_xobject_renders_e2e() {
+    let xobj_body = b"1 0 0 rg 0 0 10 10 re f";
+    let mut fx = format!(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length {} >>\nstream\n",
+        xobj_body.len()
+    )
+    .into_bytes();
+    fx.extend_from_slice(xobj_body);
+    fx.extend_from_slice(b"\nendstream");
+    let content_body = b"/Fx Do";
+    let mut contents = format!("<< /Length {} >>\nstream\n", content_body.len()).into_bytes();
+    contents.extend_from_slice(content_body);
+    contents.extend_from_slice(b"\nendstream");
+    let objects = vec![
+        (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+        (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+        (
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 20] /Resources << /XObject << /Fx 4 0 R >> >> /Contents 5 0 R >>"
+                .to_vec(),
+        ),
+        (4, fx),
+        (5, contents),
+    ];
+    let path = tmp_path("xobj_e2e");
+    std::fs::write(&path, build_table_pdf(&objects, 1)).unwrap();
+    let doc = Doc::open(&path).unwrap();
+    let content = doc.page_contents(0).unwrap();
+    let shadings = doc.page_shadings(0).unwrap();
+    let xobjects = doc.page_xobjects(0).unwrap();
+    // MediaBox [0 0 20 20], rotate 0, scale 1 -> user->device with y flip.
+    let mat = [1.0, 0.0, 0.0, -1.0, 0.0, 20.0];
+    let img = tinta_engine::raster::interp::Interp::with_initial_ctm(20, 20, &shadings, mat)
+        .with_xobjects(xobjects)
+        .run(&content)
+        .expect("run");
+    // User rect (0,0)-(10,10) maps to device y in [10,20]: (5,15) red,
+    // (5,5) stays white.
+    assert_eq!(img.pixel(5, 15), [255, 0, 0]);
+    assert_eq!(img.pixel(5, 5), [255, 255, 255]);
     std::fs::remove_file(&path).ok();
 }
