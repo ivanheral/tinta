@@ -1,99 +1,99 @@
 {
- "timestamp": "2026-12-20T15:21:26+0100",
- "git": "684c100",
+ "timestamp": "2026-12-21T12:14:17+0100",
+ "git": "f18285f",
  "lado": 1000,
  "limite": 300,
  "semilla": 860008013,
  "resultados": {
   "fractal/portada/1": {
    "estado": "limite",
-   "real": 300.064,
-   "rss": 44957696,
-   "cpu": 273.25
+   "real": 300.07,
+   "rss": 63025152,
+   "cpu": 278.297
   },
   "gigapixel/portada/1": {
    "estado": "ok",
-   "real": 166.157,
-   "rss": 6299877376,
-   "cpu": 63.156
+   "real": 60.763,
+   "rss": 7238627328,
+   "cpu": 46.359
   },
   "abismo/portada/1": {
    "estado": "ok",
-   "real": 25.213,
-   "rss": 1307308032,
-   "cpu": 22.781
+   "real": 27.121,
+   "rss": 1305919488,
+   "cpu": 23.891
   },
   "malla/portada/1": {
    "estado": "ok",
-   "real": 21.46,
-   "rss": 1029885952,
-   "cpu": 20.281
+   "real": 23.33,
+   "rss": 1028521984,
+   "cpu": 21.078
   },
   "infinito/portada/1": {
    "estado": "ok",
-   "real": 1.615,
-   "rss": 781578240,
-   "cpu": 0.953
+   "real": 1.738,
+   "rss": 788541440,
+   "cpu": 0.875
   },
   "babel/portada/1": {
    "estado": "ok",
-   "real": 0.128,
-   "rss": 19394560,
-   "cpu": 0.062
+   "real": 0.114,
+   "rss": 16605184,
+   "cpu": 0.047
   },
   "oraculo/portada/1": {
    "estado": "ok",
-   "real": 61.788,
-   "rss": 23003136,
-   "cpu": 58.859
+   "real": 63.087,
+   "rss": 22122496,
+   "cpu": 60.484
   },
   "firmamento/portada/1": {
    "estado": "ok",
-   "real": 187.427,
-   "rss": 27783168,
-   "cpu": 179.734
+   "real": 182.713,
+   "rss": 26722304,
+   "cpu": 176.25
   },
   "enigma/portada/1": {
    "estado": "ok",
-   "real": 294.826,
-   "rss": 36511744,
-   "cpu": 279.859
+   "real": 296.895,
+   "rss": 49549312,
+   "cpu": 283.797
   },
   "guiones/portada/1": {
    "estado": "ok",
-   "real": 8.769,
-   "rss": 21602304,
-   "cpu": 8.391
+   "real": 8.613,
+   "rss": 18018304,
+   "cpu": 7.906
   },
   "ovillo/portada/1": {
    "estado": "ok",
-   "real": 13.583,
-   "rss": 221884416,
-   "cpu": 13.141
+   "real": 15.526,
+   "rss": 220209152,
+   "cpu": 14.062
   },
   "cebolla/portada/1": {
    "estado": "limite",
-   "real": 300.032,
-   "rss": 171712512,
-   "cpu": 281.016
+   "real": 300.023,
+   "rss": 170037248,
+   "cpu": 270.047
   },
   "infinito/aleatoria/982335": {
    "estado": "ok",
-   "real": 15.54,
-   "rss": 956137472,
-   "cpu": 14.453
+   "real": 13.722,
+   "rss": 959791104,
+   "cpu": 13.156
   },
   "infinito/honda/999999": {
    "estado": "ok",
-   "real": 16.587,
-   "rss": 958197760,
-   "cpu": 15.094
+   "real": 13.952,
+   "rss": 958746624,
+   "cpu": 13.516
   },
   "babel/zoom/2": {
    "estado": "ok",
-   "real": 0.138,
-   "rss": 19636224,
-   "cpu": 0.031
+   "real": 0.109,
+   "rss": 16519168,
+   "cpu": 0.016
   }
  }
 }

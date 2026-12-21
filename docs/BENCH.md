@@ -78,21 +78,21 @@ active), far too slow), so its tone is coarser than the MuPDF reference.
 
 | monstruo | sesión | páginas | estado | tinta | RSS | CPU | MAE vs ref | meta |
 |---|---|---|---|---|---|---|---|---|
-| fractal | portada | 1 | TIMEOUT | 300.064 s | 43 MB | 273.25 s | - | ✗ ✗ |
-| gigapixel | portada | 1 | OK | 156.194 s | 6008 MB | 63.16 s | - | ✗ ✗ |
-| abismo | portada | 1 | OK | 24.849 s | 1247 MB | 22.78 s | - | ✗ ✗ |
-| malla | portada | 1 | OK | 21.063 s | 982 MB | 20.28 s | - | ✗ ✗ |
-| infinito | portada | 1 | OK | 0.002 s | 745 MB | 0.95 s | - | ✓ ✗ |
-| babel | portada | 1 | OK | 0.021 s | 18 MB | 0.06 s | 103.21 (max 255) | ✗ ✓ |
-| oraculo | portada | 1 | OK | 61.677 s | 22 MB | 58.86 s | 3.608 (max 255) | ✗ ✓ |
-| firmamento | portada | 1 | OK | 187.321 s | 26 MB | 179.73 s | 14.926 (max 255) | ✗ |
-| enigma | portada | 1 | OK | 294.706 s | 35 MB | 279.86 s | - | ✗ |
-| guiones | portada | 1 | OK | 8.658 s | 21 MB | 8.39 s | 15.296 (max 175) | ✗ |
-| ovillo | portada | 1 | OK | 13.426 s | 212 MB | 13.14 s | 129.988 (max 255) | ✗ |
-| cebolla | portada | 1 | TIMEOUT | 300.032 s | 164 MB | 281.02 s | - | ✗ ✗ |
-| infinito | aleatoria | 982335 | OK | 13.652 s | 912 MB | 14.45 s | - | ✗ ✗ |
-| infinito | honda | 999999 | OK | 15.409 s | 914 MB | 15.09 s | - | ✗ ✗ |
-| babel | zoom | 2 | OK | 0.006 s | 19 MB | 0.03 s | 154.25 (max 254) | ✓ ✓ |
+| fractal | portada | 1 | TIMEOUT | 300.070 s | 60 MB | 278.30 s | - | ✗ ✗ |
+| gigapixel | portada | 1 | OK | 50.569 s | 6903 MB | 46.36 s | - | ✗ ✗ |
+| abismo | portada | 1 | OK | 26.757 s | 1245 MB | 23.89 s | - | ✗ ✗ |
+| malla | portada | 1 | OK | 22.929 s | 981 MB | 21.08 s | - | ✗ ✗ |
+| infinito | portada | 1 | OK | 0.003 s | 752 MB | 0.88 s | - | ✓ ✗ |
+| babel | portada | 1 | OK | 0.012 s | 16 MB | 0.05 s | 103.21 (max 255) | ✗ ✓ |
+| oraculo | portada | 1 | OK | 62.982 s | 21 MB | 60.48 s | 3.608 (max 255) | ✗ ✓ |
+| firmamento | portada | 1 | OK | 182.617 s | 25 MB | 176.25 s | 14.926 (max 255) | ✗ |
+| enigma | portada | 1 | OK | 296.784 s | 47 MB | 283.80 s | 70.477 (max 255) | ✗ |
+| guiones | portada | 1 | OK | 8.474 s | 17 MB | 7.91 s | 15.296 (max 175) | ✗ |
+| ovillo | portada | 1 | OK | 15.375 s | 210 MB | 14.06 s | 129.988 (max 255) | ✗ |
+| cebolla | portada | 1 | TIMEOUT | 300.023 s | 162 MB | 270.05 s | - | ✗ ✗ |
+| infinito | aleatoria | 982335 | OK | 12.554 s | 915 MB | 13.16 s | - | ✗ ✗ |
+| infinito | honda | 999999 | OK | 12.889 s | 914 MB | 13.52 s | - | ✗ ✗ |
+| babel | zoom | 2 | OK | 0.006 s | 16 MB | 0.02 s | 154.25 (max 254) | ✓ ✓ |
 
 <!-- BENCH:AUTO:FIN -->
 
