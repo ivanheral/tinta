@@ -10,7 +10,7 @@
 //! Everything stays tolerant: malformed content is skipped, never fatal
 //! (PDF viewers must degrade, not crash).
 
-use super::{render_region, FillRule, Point, SubPath};
+use super::{render_region, row_bands, FillRule, Point, SubPath};
 use crate::error::Result;
 use crate::lex::{Parser, Val};
 
@@ -144,16 +144,6 @@ impl Rgb {
     pub fn pixel(&self, x: u32, y: u32) -> [u8; 3] {
         let i = (y as usize * self.width as usize + x as usize) * 3;
         [self.data[i], self.data[i + 1], self.data[i + 2]]
-    }
-
-    fn blend(&mut self, x: u32, y: u32, rgb: [u8; 3], c: u8) {
-        let i = (y as usize * self.width as usize + x as usize) * 3;
-        let iv = (255 - c) as u32;
-        let ci = c as u32;
-        for ch in 0..3 {
-            let dst = self.data[i + ch] as u32;
-            self.data[i + ch] = ((dst * iv + rgb[ch] as u32 * ci + 127) / 255) as u8;
-        }
     }
 }
 
@@ -559,13 +549,26 @@ impl Interp {
                 let y0 = region.1 as usize;
                 let x1 = (region.2 as usize).min(self.width as usize);
                 let y1 = (region.3 as usize).min(self.height as usize);
-                for y in y0..y1 {
-                    let base = y * self.width as usize;
-                    for x in x0..x1 {
-                        let i = base + x;
-                        acc[i] = ((acc[i] as u32 * mask.coverage()[i] as u32) / 255) as u8;
-                    }
-                }
+                let w = self.width as usize;
+                let cov_mask = mask.coverage();
+                row_bands(
+                    acc,
+                    y0,
+                    y1,
+                    w,
+                    &(|row0, band| {
+                        let rows = band.len() / w;
+                        for r in 0..rows {
+                            let b_rel = r * w;
+                            let b_abs = (row0 + r) * w;
+                            for x in x0..x1 {
+                                band[b_rel + x] = ((band[b_rel + x] as u32
+                                    * cov_mask[b_abs + x] as u32)
+                                    / 255) as u8;
+                            }
+                        }
+                    }),
+                );
             }
         }
         self.clip_bbox = Some(region);
@@ -585,13 +588,24 @@ impl Interp {
         let y0 = (ry0 as usize).min(self.height as usize);
         let x1 = (rx1 as usize).min(self.width as usize);
         let y1 = (ry1 as usize).min(self.height as usize);
-        for y in y0..y1 {
-            let base = y * self.width as usize;
-            for x in x0..x1 {
-                let i = base + x;
-                cov[i] = ((cov[i] as u32 * mask[i] as u32) / 255) as u8;
-            }
-        }
+        let w = self.width as usize;
+        row_bands(
+            cov,
+            y0,
+            y1,
+            w,
+            &(|row0, band| {
+                let rows = band.len() / w;
+                for r in 0..rows {
+                    let b_rel = r * w;
+                    let b_abs = (row0 + r) * w;
+                    for x in x0..x1 {
+                        band[b_rel + x] =
+                            ((band[b_rel + x] as u32 * mask[b_abs + x] as u32) / 255) as u8;
+                    }
+                }
+            }),
+        );
     }
 
     /// Sub-pixel dash duty cycle (subsystem H, v1): when the dash pattern is
@@ -611,9 +625,19 @@ impl Interp {
         // for phase 0 and segments many periods long — the arena case).
         let on: f64 = self.gs.dash.iter().step_by(2).sum();
         let duty = (on / period).clamp(0.0, 1.0);
-        for c in cov.iter_mut() {
-            *c = ((*c as f64) * duty).round() as u8;
-        }
+        let w = self.width as usize;
+        let h = cov.len() / w;
+        row_bands(
+            cov,
+            0,
+            h,
+            w,
+            &(|_, band| {
+                for c in band.iter_mut() {
+                    *c = ((*c as f64) * duty).round() as u8;
+                }
+            }),
+        );
     }
 
     /// Fused clip-AND + blend: intersects the coverage with the clip mask and
@@ -630,20 +654,38 @@ impl Interp {
         let y1 = (ry1 as usize).min(self.height as usize);
         let mask = self.clip_mask.as_ref();
         let w = self.width as usize;
-        for y in y0..y1 {
-            let base = y * w;
-            for x in x0..x1 {
-                let i = base + x;
-                let c = match mask {
-                    Some(m) => ((cov[i] as u32 * m[i] as u32) / 255) as u8,
-                    None => cov[i],
-                };
-                if c == 0 {
-                    continue;
+        let sw = 3 * w; // RGB stride of `out.data`
+        row_bands(
+            &mut out.data,
+            y0,
+            y1,
+            sw,
+            &(|row0, band| {
+                let rows = band.len() / sw;
+                for r in 0..rows {
+                    let b_cov = (row0 + r) * w;
+                    let b_rgb = r * sw;
+                    for x in x0..x1 {
+                        let c = match mask {
+                            Some(m) => ((cov[b_cov + x] as u32 * m[b_cov + x] as u32) / 255) as u8,
+                            None => cov[b_cov + x],
+                        };
+                        if c == 0 {
+                            continue;
+                        }
+                        // Same arithmetic as `Rgb::blend`, inlined so the band
+                        // owns the destination slice.
+                        let iv = (255 - c) as u32;
+                        let ci = c as u32;
+                        for ch in 0..3 {
+                            let dst = band[b_rgb + x * 3 + ch] as u32;
+                            band[b_rgb + x * 3 + ch] =
+                                ((dst * iv + rgb[ch] as u32 * ci + 127) / 255) as u8;
+                        }
+                    }
                 }
-                out.blend(x as u32, y as u32, rgb, c);
-            }
-        }
+            }),
+        );
     }
 
     fn paint(&mut self, out: &mut Rgb, mode: PaintMode) {
@@ -751,15 +793,34 @@ impl Interp {
             ),
             None => (0, 0, self.width as usize, self.height as usize),
         };
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let c = cov[y * self.width as usize + x];
-                if c == 0 {
-                    continue;
+        let w = self.width as usize;
+        let sw = 3 * w;
+        row_bands(
+            &mut out.data,
+            y0,
+            y1,
+            sw,
+            &(|row0, band| {
+                let rows = band.len() / sw;
+                for r in 0..rows {
+                    let b_cov = (row0 + r) * w;
+                    let b_rgb = r * sw;
+                    for x in x0..x1 {
+                        let c = cov[b_cov + x];
+                        if c == 0 {
+                            continue;
+                        }
+                        let iv = (255 - c) as u32;
+                        let ci = c as u32;
+                        for ch in 0..3 {
+                            let dst = band[b_rgb + x * 3 + ch] as u32;
+                            band[b_rgb + x * 3 + ch] =
+                                ((dst * iv + rgb[ch] as u32 * ci + 127) / 255) as u8;
+                        }
+                    }
                 }
-                out.blend(x as u32, y as u32, rgb, c);
-            }
-        }
+            }),
+        );
     }
 }
 
@@ -953,6 +1014,32 @@ mod tests {
         assert!(r > 240, "red channel stays high, got {r}");
         assert!((95..115).contains(&g), "green ≈ 255*0.4, got {g}");
         assert!((95..115).contains(&b), "blue ≈ 255*0.4, got {b}");
+    }
+
+    #[test]
+    fn banded_clip_fill() {
+        // A 1200-row page forces the parallel composite/clip path. The fill
+        // covers y∈[0,20): row 600 sits inside the clip but outside the fill.
+        let img = run("0 0 8 1200 re W n 0 0 20 20 re f", 20, 1200);
+        assert_eq!(img.pixel(2, 10), [0, 0, 0]); // inside clip + fill
+        assert_eq!(img.pixel(12, 10), [255, 255, 255]); // outside the clip
+        assert_eq!(img.pixel(2, 600), [255, 255, 255]); // inside clip, no fill
+    }
+
+    #[test]
+    fn banded_dash_duty_is_rowwise() {
+        // Full-page duty over 1200 rows: the line keeps its tone, rows it
+        // never touch stay white (0 × duty = 0).
+        let img = run(
+            "1 0 0 RG [0.0006 0.0004] 0 d 1 w 0 5.5 m 20 5.5 l S",
+            20,
+            1200,
+        );
+        let [r, g, b] = img.pixel(10, 5);
+        assert!(r > 240, "red stays high, got {r}");
+        assert!((95..115).contains(&g), "green ≈ 255*0.4, got {g}");
+        assert!((95..115).contains(&b), "blue ≈ 255*0.4, got {b}");
+        assert_eq!(img.pixel(10, 600), [255, 255, 255]);
     }
 
     #[test]

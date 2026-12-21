@@ -86,6 +86,136 @@ impl Raster {
 /// roadmap item that would close the gap without the speed cost.
 const SAMPLES: usize = 1;
 
+/// Minimum rows per thread; below that the work stays on one thread (the
+/// spawn cost dominates small sweeps — cebolla's late clips and guiones'
+/// thin bands never pay for it).
+const PAR_ROWS_PER_THREAD: usize = 64;
+
+/// Split rows `[y0, y1)` of a strided buffer (row width `w`) into bands and
+/// apply `f(row_start, band)` to each band. Bands touch disjoint rows, so
+/// they can run on separate threads; small work stays sequential. The result
+/// is deterministic: each row depends only on the edges/pixels it covers,
+/// never on the band split.
+pub(crate) fn row_bands<T: Send>(
+    data: &mut [T],
+    y0: usize,
+    y1: usize,
+    w: usize,
+    f: &(dyn Fn(usize, &mut [T]) + Sync),
+) {
+    let rows = y1.saturating_sub(y0);
+    if rows == 0 || w == 0 {
+        return;
+    }
+    let par = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let threads = par.min(rows / PAR_ROWS_PER_THREAD);
+    if threads < 2 {
+        f(y0, &mut data[y0 * w..y1 * w]);
+        return;
+    }
+    let band = rows.div_ceil(threads);
+    let mut parts = data[y0 * w..y1 * w].chunks_mut(band * w);
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(threads);
+        for i in 0.. {
+            let Some(part) = parts.next() else { break };
+            let row0 = y0 + i * band;
+            handles.push(s.spawn(move || f(row0, part)));
+        }
+        for h in handles {
+            h.join().expect("row band panic");
+        }
+    });
+}
+
+/// Sweep scanlines `[ra, rb)` against `edges` (sorted by `ymin`) and
+/// quantize each row's coverage into `band` (`(rb - ra) * width` bytes).
+/// A row's result depends only on the edges straddling its sample line, so
+/// banding cannot change the output.
+#[allow(clippy::too_many_arguments)]
+fn sweep_band(
+    edges: &[Edge],
+    ra: u32,
+    rb: u32,
+    width: u32,
+    dx0: f64,
+    dx1: f64,
+    rule: FillRule,
+    band: &mut [u8],
+) {
+    // SAMPLES=1: row r's sample line is r + 0.5. An edge straddles a band
+    // row when [e.ymin, e.ymax) meets [ra + 0.5, rb - 0.5].
+    let y_lo = ra as f64 + 0.5;
+    let y_hi = (rb - 1) as f64 + 0.5;
+    let local: Vec<Edge> = edges
+        .iter()
+        .copied()
+        .filter(|e| e.ymin <= y_hi && e.ymax > y_lo)
+        .collect();
+    let mut active: Vec<Edge> = Vec::new();
+    let mut idx = 0;
+    let mut crossings: Vec<(f64, i32)> = Vec::new();
+    let w = width as usize;
+    let mut rowcov = vec![0.0f32; w];
+    for row in ra..rb {
+        rowcov.fill(0.0);
+        for k in 0..SAMPLES {
+            let yc = row as f64 + (k as f64 + 0.5) / SAMPLES as f64;
+            while idx < local.len() && local[idx].ymin <= yc {
+                active.push(local[idx]);
+                idx += 1;
+            }
+            active.retain(|e| e.ymax > yc);
+            if active.is_empty() {
+                continue;
+            }
+            crossings.clear();
+            for e in &active {
+                // Half-open [ymin, ymax): horizontal edges never straddle.
+                if yc >= e.ymin && yc < e.ymax {
+                    let t = (yc - e.ymin) / (e.ymax - e.ymin);
+                    crossings.push((e.x0 + t * (e.x1 - e.x0), e.dir));
+                }
+            }
+            if crossings.is_empty() {
+                continue;
+            }
+            crossings.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            // Sweep spans; accumulate exact horizontal overlap per pixel.
+            let mut winding: i32 = 0;
+            let mut span_start: Option<f64> = None;
+            let mut first = true;
+            for &(x, dir) in &crossings {
+                if first {
+                    first = false;
+                    span_start = Some(x);
+                    winding = dir;
+                    continue;
+                }
+                // Span [prev_x, x) with the winding accumulated so far.
+                let inside = match rule {
+                    FillRule::Nonzero => winding != 0,
+                    FillRule::EvenOdd => winding % 2 != 0,
+                };
+                if let Some(xs) = span_start.take() {
+                    if inside {
+                        accumulate_span(&mut rowcov, xs, x, dx0, dx1);
+                    }
+                }
+                winding += dir;
+                span_start = Some(x);
+            }
+        }
+        // Quantize the row mean (samples already carry the 1/SAMPLES weight).
+        let base = (row - ra) as usize * w;
+        for x in 0..w {
+            band[base + x] = (rowcov[x] * 255.0 / SAMPLES as f32).round().min(255.0) as u8;
+        }
+    }
+}
+
 /// Rasterize subpaths into a coverage buffer (full page).
 pub fn render(sp: &[SubPath], width: u32, height: u32, rule: FillRule) -> Raster {
     render_region(sp, width, height, rule, None)
@@ -137,66 +267,28 @@ pub fn render_region(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // Sweep scanlines; maintain the active edge set.
-    let mut active: Vec<Edge> = Vec::new();
-    let mut idx = 0;
-    let mut crossings: Vec<(f64, i32)> = Vec::new();
-    let mut rowcov = vec![0.0f32; width as usize];
-    for row in row0..row1 {
-        rowcov.fill(0.0);
-        for k in 0..SAMPLES {
-            let yc = row as f64 + (k as f64 + 0.5) / SAMPLES as f64;
-            while idx < edges.len() && edges[idx].ymin <= yc {
-                active.push(edges[idx]);
-                idx += 1;
-            }
-            active.retain(|e| e.ymax > yc);
-            if active.is_empty() {
-                continue;
-            }
-            crossings.clear();
-            for e in &active {
-                // Half-open [ymin, ymax): horizontal edges never straddle.
-                if yc >= e.ymin && yc < e.ymax {
-                    let t = (yc - e.ymin) / (e.ymax - e.ymin);
-                    crossings.push((e.x0 + t * (e.x1 - e.x0), e.dir));
-                }
-            }
-            if crossings.is_empty() {
-                continue;
-            }
-            crossings.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-            // Sweep spans; accumulate exact horizontal overlap per pixel.
-            let mut winding: i32 = 0;
-            let mut span_start: Option<f64> = None;
-            let mut first = true;
-            for &(x, dir) in &crossings {
-                if first {
-                    first = false;
-                    span_start = Some(x);
-                    winding = dir;
-                    continue;
-                }
-                // Span [prev_x, x) with the winding accumulated so far.
-                let inside = match rule {
-                    FillRule::Nonzero => winding != 0,
-                    FillRule::EvenOdd => winding % 2 != 0,
-                };
-                if let Some(xs) = span_start.take() {
-                    if inside {
-                        accumulate_span(&mut rowcov, xs, x, dx0, dx1);
-                    }
-                }
-                winding += dir;
-                span_start = Some(x);
-            }
-        }
-        // Quantize the row mean (samples already carry the 1/SAMPLES weight).
-        let base = row as usize * out.width as usize;
-        for x in 0..width as usize {
-            out.cov[base + x] = (rowcov[x] * 255.0 / SAMPLES as f32).round().min(255.0) as u8;
-        }
-    }
+    // Sweep scanlines in row bands: disjoint rows, so the bands run on
+    // separate threads without changing a single output byte.
+    let w = width as usize;
+    row_bands(
+        &mut out.cov,
+        row0 as usize,
+        row1 as usize,
+        w,
+        &(|row0, band| {
+            let row1 = row0 + band.len() / w;
+            sweep_band(
+                &edges,
+                row0 as u32,
+                row1 as u32,
+                width,
+                dx0,
+                dx1,
+                rule,
+                band,
+            );
+        }),
+    );
     out
 }
 
@@ -320,6 +412,19 @@ mod tests {
             FillRule::Nonzero,
         );
         assert!(r2.coverage().iter().all(|&c| c == 0));
+    }
+
+    #[test]
+    fn banded_render_is_exact() {
+        // 1200 rows exceed the parallel threshold: exercise the banded path.
+        let r = render(&[rect(0.0, 0.0, 10.0, 1200.0)], 10, 1200, FillRule::Nonzero);
+        for y in [0, 1, 600, 1198, 1199] {
+            assert_eq!(r.coverage_at(5, y), 255, "row {y}");
+        }
+        // A half-pixel-wide column stays exact at any row (band clamping).
+        let h = render(&[rect(0.0, 0.0, 0.5, 1200.0)], 10, 1200, FillRule::Nonzero);
+        assert_eq!(h.coverage_at(0, 600), 128);
+        assert_eq!(h.coverage_at(1, 600), 0);
     }
 
     #[test]
