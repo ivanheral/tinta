@@ -25,17 +25,6 @@ const MAX_ENGINE_RENDER_PX: u64 = 64_000_000;
 /// (the `infinito` monster), and a crash cannot be caught for fallback.
 const ARENA_ENGINE_FIRST_PAGES: u64 = 10_000;
 
-/// Content operators the v1 interpreter does not paint (inline images,
-/// text, transparency groups, XObjects). Shadings are painted by the engine
-/// when they are type 1 with a type-4 function; anything else errors and
-/// falls back. A page using a remaining gap renders better through MuPDF.
-/// Naive substring scan: false positives only push toward MuPDF-first.
-fn content_uses_engine_gaps(content: &[u8]) -> bool {
-    [b"BT".as_slice(), b"BI", b"BDC", b"gs", b"Do"]
-        .iter()
-        .any(|pat| content.windows(pat.len()).any(|w| w == *pat))
-}
-
 /// Axis-aligned rectangle in PDF points (page coordinate space: origin
 /// bottom-left, y up). Plain data at the engine/UI boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -289,58 +278,42 @@ impl PdfDoc {
             bail!("engine render exceeds the device-pixel budget");
         }
         let content = engine.page_contents(index as u64)?;
-        // Display prints the exact round-trip decimal — no precision loss.
-        let head = format!(
-            "{} {} {} {} {} {} cm\n",
-            mat[0], mat[1], mat[2], mat[3], mat[4], mat[5]
-        );
-        let mut stream = head.into_bytes();
-        stream.extend_from_slice(&content);
         let shadings = engine.page_shadings(index as u64)?;
-        let img = tinta_engine::raster::interp::Interp::with_shadings(w_px, h_px, &shadings)
-            .run(&stream)?;
+        // Pass the user→device matrix straight to the interpreter (no ASCII
+        // `cm` serialization, no content-stream copy).
+        let img =
+            tinta_engine::raster::interp::Interp::with_initial_ctm(w_px, h_px, &shadings, mat)
+                .run(&content)?;
         Ok((img.data, img.width, img.height))
     }
 
-    /// Arena render selection (Phase 3): engine-first when MuPDF is hostile
-    /// (huge/degenerate page trees) or the content sticks to operators the v1
-    /// interpreter paints (no shadings/inline images/text/transparency/
-    /// XObjects); otherwise MuPDF-first (its AA, text and shadings are
-    /// better) with the engine as fallback. Each direction falls back to the
-    /// other on error.
+    /// Arena render selection: the engine goes first — its strict `Interp`
+    /// contract errors on anything it cannot paint (text, inline images,
+    /// XObjects, transparency, non-type-1 shadings), so a failure honestly
+    /// falls back to MuPDF instead of painting a blank page. Huge/degenerate
+    /// page trees crash MuPDF's recursive walk, so there the engine error is
+    /// propagated rather than falling into MuPDF.
     pub fn render_arena_rgb(
         &self,
         index: usize,
         scale: f32,
     ) -> Result<(Vec<u8>, u32, u32, usize, u8)> {
-        let engine_first = match &self.engine {
-            Some(e) => {
-                if e.page_count().unwrap_or(0) > ARENA_ENGINE_FIRST_PAGES {
-                    true
-                } else {
-                    match e.page_contents(index as u64) {
-                        Ok(content) => !content_uses_engine_gaps(&content),
-                        Err(_) => false, // engine can't read it → MuPDF
-                    }
-                }
-            }
-            None => false,
-        };
-        let mupdf = || self.render_rgb_scale(index, scale);
         let engine = || {
             self.render_engine_rgb(index, scale as f64)
                 .map(|(d, w, h)| (d, w, h, (w as usize) * 3, 3))
         };
-        if engine_first {
-            match engine() {
-                Ok(r) => Ok(r),
-                Err(_) => mupdf(),
-            }
-        } else {
-            match mupdf() {
-                Ok(r) => Ok(r),
-                Err(_) => engine(),
-            }
+        let mupdf = || self.render_rgb_scale(index, scale);
+        // MuPDF's page-tree walk stack-overflows on degenerate trees (the
+        // `infinito` monster); the engine indexes them iteratively. There we
+        // must not fall back into MuPDF — propagate the engine's error.
+        let huge_tree = matches!(
+            &self.engine,
+            Some(e) if e.page_count().unwrap_or(0) > ARENA_ENGINE_FIRST_PAGES
+        );
+        match engine() {
+            Ok(r) => Ok(r),
+            Err(_) if !huge_tree => mupdf(),
+            Err(e) => Err(e),
         }
     }
 
@@ -361,7 +334,7 @@ impl PdfDoc {
                 &Matrix::new_scale(scale, scale),
                 &Colorspace::device_rgb(),
                 alpha,
-                false,
+                true, // GUI: show annotations/widgets (arena keeps them off).
             )
             .with_context(|| format!("failed to render page {}", index + 1))?;
         let (w, h) = (pm.width(), pm.height());

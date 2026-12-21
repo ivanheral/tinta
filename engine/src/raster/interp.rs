@@ -218,6 +218,15 @@ impl Interp {
         }
     }
 
+    /// Like `with_shadings`, with an initial CTM (the page's user→device
+    /// matrix). Lets callers pass the matrix directly instead of serializing a
+    /// `cm` operator into the content stream (no ASCII round-trip, no copy).
+    pub fn with_initial_ctm(width: u32, height: u32, shadings: &[Shading], ctm: [f64; 6]) -> Self {
+        let mut s = Self::with_shadings(width, height, shadings);
+        s.gs.ctm = Ctm(ctm);
+        s
+    }
+
     /// Interpret a content stream into an RGB image. Tolerant: unknown or
     /// malformed operators are skipped.
     pub fn run(&mut self, content: &[u8]) -> Result<Rgb> {

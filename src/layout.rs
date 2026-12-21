@@ -135,20 +135,24 @@ pub fn compute_window(
             }
         }
         ViewMode::Book => {
-            // Rows: page 0 alone, then pairs (1,2), (3,4), ...
+            // Rows: page 0 alone, then pairs (1,2), (3,4), ... A windowed
+            // layout starting at a row start (odd page) skips the lone first
+            // page and pairs from index 0, so pair parity matches the
+            // full-document layout.
             let half_w = ((avail_w - gap) / 2.0).max(1.0);
             let mut y = prefix_y;
-
-            let (w0, h0) = page_size(sizes[0].0, sizes[0].1, half_w, zoom, ppp);
-            boxes.push(PageBox {
-                x: (avail_w - w0) / 2.0,
-                y,
-                w: w0,
-                h: h0,
-            });
-            y += h0 + gap;
-
-            let mut i = 1;
+            let mut i = 0;
+            if first == 0 {
+                let (w0, h0) = page_size(sizes[0].0, sizes[0].1, half_w, zoom, ppp);
+                boxes.push(PageBox {
+                    x: (avail_w - w0) / 2.0,
+                    y,
+                    w: w0,
+                    h: h0,
+                });
+                y += h0 + gap;
+                i = 1;
+            }
             while i < sizes.len() {
                 let (wa, ha) = page_size(sizes[i].0, sizes[i].1, half_w, zoom, ppp);
                 let paired = i + 1 < sizes.len();
@@ -319,5 +323,30 @@ mod tests {
         assert_eq!(win.boxes.len(), 2);
         assert!((win.boxes[0].y - full.boxes[1].y).abs() < 0.01);
         assert!((win.boxes[1].y - full.boxes[2].y).abs() < 0.01);
+    }
+
+    #[test]
+    fn book_window_pairs_from_row_start() {
+        let sizes = [LETTER, LETTER, LETTER, LETTER];
+        let full = compute(&sizes, 800.0, &Zoom::FitWidth, ViewMode::Book, 1.0, GAP);
+        // Full Book layout rows: [0], [1,2], [3].
+        assert_eq!(full.boxes.len(), 4);
+        // A window starting at page 1 (a row start) pairs pages 1 and 2 on
+        // one row — it must NOT treat the first windowed page as a lone page.
+        let win = compute_window(
+            &sizes[1..3],
+            1,
+            full.boxes[1].y,
+            800.0,
+            &Zoom::FitWidth,
+            ViewMode::Book,
+            1.0,
+            GAP,
+        );
+        assert_eq!(win.first, 1);
+        assert_eq!(win.boxes.len(), 2);
+        assert_eq!(win.boxes[0].y, win.boxes[1].y); // same row, side by side
+        assert!(win.boxes[1].x > win.boxes[0].x);
+        assert!((win.boxes[0].y - full.boxes[1].y).abs() < 0.01);
     }
 }

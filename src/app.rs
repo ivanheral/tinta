@@ -46,6 +46,8 @@ const LAZY_THRESHOLD: usize = 4096;
 const LAZY_SEED: usize = 64;
 /// Pages laid out on each side of the current page in lazy mode.
 const LAZY_MARGIN: usize = 24;
+/// Minimum frames between two scroll-driven state writes (~2 s at 60 fps).
+const PERSIST_DEBOUNCE: u64 = 120;
 
 struct CachedPage {
     texture: egui::TextureHandle,
@@ -92,6 +94,7 @@ pub struct TintaApp {
     page_index: usize,
     scroll_y: f32,
     viewport_h: f32,
+    viewport_w: f32,
     /// One-shot scroll requests: (page, optional quad to center on).
     pending_goto: Option<(usize, Option<PdfQuad>)>,
     /// Offset forced into the ScrollArea for exactly one frame.
@@ -104,6 +107,8 @@ pub struct TintaApp {
 
     cache: HashMap<(usize, u32), CachedPage>,
     clock: u64,
+    /// Frame of the last state write (debounces the scroll hot path).
+    last_persist: u64,
 
     outline: Vec<OutlineItem>,
     show_outline: bool,
@@ -161,6 +166,7 @@ impl TintaApp {
             page_index: 0,
             scroll_y: 0.0,
             viewport_h: 0.0,
+            viewport_w: 0.0,
             pending_goto: None,
             force_scroll: None,
             layout: None,
@@ -168,6 +174,7 @@ impl TintaApp {
             content_rect: None,
             cache: HashMap::new(),
             clock: 0,
+            last_persist: 0,
             outline: Vec::new(),
             show_outline: false,
             search: SearchState::default(),
@@ -310,9 +317,12 @@ impl TintaApp {
                 self.pending_goto = Some((self.page_index, None));
                 self.scroll_y = 0.0;
                 let z = mem.and_then(|m| m.zoom_percent).or(self.state.zoom_percent);
-                if let Some(z) = z {
-                    self.zoom = Zoom::Percent(z);
-                }
+                // Always set: no saved zoom means FitWidth (don't leak the
+                // previous document's Percent zoom into this one).
+                self.zoom = match z {
+                    Some(z) => Zoom::Percent(z),
+                    None => Zoom::FitWidth,
+                };
                 self.cache.clear();
                 self.selection = None;
                 self.search.close();
@@ -345,6 +355,7 @@ impl TintaApp {
     }
 
     fn persist(&mut self) {
+        self.last_persist = self.clock;
         if let (Some(path), Some(doc)) = (&self.state_path, &self.doc) {
             let key = doc.source().display().to_string();
             self.state.last_file = Some(key.clone());
@@ -414,7 +425,9 @@ impl TintaApp {
     }
 
     fn goto_hit(&mut self, hit: &Hit) {
-        self.page_index = hit.page;
+        // Normalize to the spread start in Book mode; the scroll target keeps
+        // the hit's own page so the quad highlights the right box.
+        self.page_index = layout::spread_start(self.mode, hit.page);
         self.pending_goto = Some((hit.page, Some(hit.quad)));
     }
 
@@ -434,6 +447,23 @@ impl TintaApp {
             Zoom::Percent(p) => p / 100.0,
         };
         (((w_pt * factor).round().max(1.0)) as u32).min(MAX_TEX_W)
+    }
+
+    /// Current effective zoom in percent. For `FitWidth`, the width the fit
+    /// actually produces on the current page, so wheel/keys zoom the live
+    /// view instead of rebasing on an arbitrary 100%.
+    fn zoom_percent_base(&self, ppp: f32) -> f64 {
+        match self.zoom {
+            Zoom::Percent(p) => p,
+            Zoom::FitWidth => {
+                let (w_pt, _) = self.size_at(self.page_index);
+                if w_pt > 0.0 && self.viewport_w > 0.0 {
+                    (self.viewport_w as f64 * ppp as f64) / w_pt * 100.0
+                } else {
+                    100.0
+                }
+            }
+        }
     }
 
     /// Render every visible page missing from the cache, then evict LRU
@@ -509,7 +539,8 @@ impl TintaApp {
                 }
                 let px = (cp.0 - b.x) / scale;
                 let py = h_pt as f32 - (cp.1 - b.y) / scale;
-                return Some((i, (px, py)));
+                // Document page number, not the window-local box index.
+                return Some((lay.first + i, (px, py)));
             }
         }
         None
@@ -646,10 +677,15 @@ impl TintaApp {
             .iter()
             .position(|b| b.bottom() > self.scroll_y + 2.0)
             .unwrap_or(lay.boxes.len() - 1);
-        let norm = layout::spread_start(self.mode, idx);
+        // Box index -> document page (windowed layouts start at `first`).
+        let norm = layout::spread_start(self.mode, lay.first + idx);
         if norm != self.page_index {
             self.page_index = norm;
-            self.persist();
+            // Scroll hot path: debounce the disk write so scrolling does not
+            // touch the filesystem on every page boundary.
+            if self.clock.saturating_sub(self.last_persist) >= PERSIST_DEBOUNCE {
+                self.persist();
+            }
         }
     }
 
@@ -758,11 +794,14 @@ impl TintaApp {
                 actions.search_delta = if shift { -1 } else { 1 };
             }
             if !shift {
+                // In Book mode H/L step one whole spread (±2 pages): page_index
+                // is the spread's left page, so ±1 would normalize back to it.
+                let page_step = if self.mode == ViewMode::Book { 2 } else { 1 };
                 if i.key_pressed(egui::Key::H) {
-                    actions.page_delta -= 1;
+                    actions.page_delta -= page_step;
                 }
                 if i.key_pressed(egui::Key::L) {
-                    actions.page_delta += 1;
+                    actions.page_delta += page_step;
                 }
                 if i.key_pressed(egui::Key::Slash) {
                     actions.open_search = true;
@@ -772,6 +811,9 @@ impl TintaApp {
                 }
                 if i.key_pressed(egui::Key::B) {
                     actions.toggle_outline = true;
+                }
+                if i.key_pressed(egui::Key::M) {
+                    actions.toggle_mode = true;
                 }
                 if i.key_pressed(egui::Key::D) {
                     actions.scroll += (self.viewport_h * 0.5).max(40.0);
@@ -795,7 +837,8 @@ impl TintaApp {
         if actions.zoom_reset {
             self.set_zoom(Zoom::FitWidth);
         } else if actions.zoom_delta != 0.0 {
-            self.set_zoom(apply_zoom(self.zoom, actions.zoom_delta));
+            let base = self.zoom_percent_base(ctx.pixels_per_point());
+            self.set_zoom(apply_zoom(base, actions.zoom_delta));
         }
         if actions.toggle_mode {
             self.mode = match self.mode {
@@ -887,14 +930,11 @@ fn paint_overlay(
     painter.rect_filled(r, round, color);
 }
 
-/// Apply a multiplicative zoom delta (wheel/keys), clamped to [ZOOM_MIN, ZOOM_MAX].
-fn apply_zoom(zoom: Zoom, delta: f64) -> Zoom {
-    let base = match zoom {
-        Zoom::FitWidth => 100.0,
-        Zoom::Percent(p) => p,
-    };
-    // Round to 0.1% so repeated multiplicative steps stay exact (115.0, not
-    // 114.99999999999999) and the status-bar label is stable.
+/// Apply a multiplicative zoom delta to the current effective zoom percent,
+/// clamped to [ZOOM_MIN, ZOOM_MAX]. `base` is the current zoom in percent —
+/// for `FitWidth` the caller passes the effective fit-width percent so that
+/// zooming scales the live view instead of jumping to an arbitrary 100%.
+fn apply_zoom(base: f64, delta: f64) -> Zoom {
     let next = (base * (1.0 + delta)).clamp(ZOOM_MIN, ZOOM_MAX);
     Zoom::Percent((next * 10.0).round() / 10.0)
 }
@@ -967,10 +1007,12 @@ impl eframe::App for TintaApp {
                             self.persist();
                         }
                         if ui.button("+").on_hover_text("Zoom in").clicked() {
-                            self.set_zoom(apply_zoom(self.zoom, 0.15));
+                            let base = self.zoom_percent_base(ui.ctx().pixels_per_point());
+                            self.set_zoom(apply_zoom(base, 0.15));
                         }
                         if ui.button("−").on_hover_text("Zoom out").clicked() {
-                            self.set_zoom(apply_zoom(self.zoom, -0.15));
+                            let base = self.zoom_percent_base(ui.ctx().pixels_per_point());
+                            self.set_zoom(apply_zoom(base, -0.15));
                         }
                         if ui.button("Fit").on_hover_text("Fit width (0)").clicked() {
                             self.set_zoom(Zoom::FitWidth);
@@ -985,6 +1027,22 @@ impl eframe::App for TintaApp {
                             .clicked()
                         {
                             self.show_outline = !self.show_outline;
+                        }
+                        if ui
+                            .button(if self.mode == ViewMode::Book {
+                                "Scroll"
+                            } else {
+                                "Book"
+                            })
+                            .on_hover_text("Toggle view mode (M)")
+                            .clicked()
+                        {
+                            self.mode = match self.mode {
+                                ViewMode::Continuous => ViewMode::Book,
+                                ViewMode::Book => ViewMode::Continuous,
+                            };
+                            self.goto_page(self.page_index);
+                            self.persist();
                         }
                     }
                 });
@@ -1012,6 +1070,17 @@ impl eframe::App for TintaApp {
                 if let Some(hint) = self.active_hint() {
                     ui.add_space(10.0);
                     ui.label(ui::status_text(&format!("— {hint}")));
+                }
+                // Surface errors while a document is open (the welcome card
+                // already covers the doc-is-none case).
+                if self.doc.is_some() {
+                    if let Some(err) = self.error.as_deref() {
+                        ui.add_space(10.0);
+                        ui.colored_label(
+                            ui::error_color(),
+                            ui::status_text(&format!("error: {err}")),
+                        );
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.doc.is_some() {
@@ -1083,11 +1152,14 @@ impl eframe::App for TintaApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let mut target = None;
-                        for item in &self.outline {
-                            ui.indent(item.depth, |ui| {
-                                if ui.selectable_label(false, &item.title).clicked() {
-                                    target = Some(item.page);
-                                }
+                        for (idx, item) in self.outline.iter().enumerate() {
+                            // Unique id per row: duplicate titles must not collide.
+                            ui.push_id(idx, |ui| {
+                                ui.indent(item.depth, |ui| {
+                                    if ui.selectable_label(false, &item.title).clicked() {
+                                        target = Some(item.page);
+                                    }
+                                });
                             });
                         }
                         if let Some(page) = target {
@@ -1157,6 +1229,7 @@ impl eframe::App for TintaApp {
             let avail = ui.available_size();
             let ppp = ui.ctx().pixels_per_point();
             self.viewport_h = avail.y;
+            self.viewport_w = avail.x;
 
             // Phase 1b: whole-document layout for normal docs; a window
             // around the current page for huge ones — the size scan is the
@@ -1311,21 +1384,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zoom_delta_from_fit_width() {
-        let Zoom::Percent(p) = apply_zoom(Zoom::FitWidth, 0.15) else {
-            panic!("expected percent zoom")
-        };
-        assert!((p - 115.0).abs() < 1e-9, "got {p}");
+    fn zoom_delta_from_percent() {
+        assert_eq!(apply_zoom(100.0, 0.15), Zoom::Percent(115.0));
     }
 
     #[test]
-    fn zoom_delta_percent() {
-        assert_eq!(apply_zoom(Zoom::Percent(100.0), -0.25), Zoom::Percent(75.0));
+    fn zoom_delta_negative() {
+        assert_eq!(apply_zoom(100.0, -0.25), Zoom::Percent(75.0));
     }
 
     #[test]
     fn zoom_clamped() {
-        assert_eq!(apply_zoom(Zoom::Percent(800.0), 1.0), Zoom::Percent(800.0));
-        assert_eq!(apply_zoom(Zoom::Percent(25.0), -1.0), Zoom::Percent(25.0));
+        assert_eq!(apply_zoom(800.0, 1.0), Zoom::Percent(800.0));
+        assert_eq!(apply_zoom(25.0, -1.0), Zoom::Percent(25.0));
     }
 }

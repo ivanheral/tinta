@@ -65,7 +65,12 @@ pub fn save_to(path: &Path, state: &AppState) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, serde_json::to_string_pretty(state)?)?;
+    let json = serde_json::to_string_pretty(state)?;
+    // Atomic write: temp file + rename in the same directory, so a crash
+    // mid-write never corrupts the state file (readers see old or new).
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, path)?;
     Ok(())
 }
 
