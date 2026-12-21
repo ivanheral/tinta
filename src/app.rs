@@ -111,6 +111,10 @@ pub struct TintaApp {
     last_persist: u64,
 
     outline: Vec<OutlineItem>,
+    /// Lazy outline: MuPDF's `outlines()` is only walked when the panel is
+    /// first opened. Eager loading made `open()` cost seconds on the 1M-marker
+    /// `infinito` monster; the panel is closed by default, so defer it.
+    outline_loaded: bool,
     show_outline: bool,
     search: SearchState,
     selection: Option<Selection>,
@@ -176,6 +180,7 @@ impl TintaApp {
             clock: 0,
             last_persist: 0,
             outline: Vec::new(),
+            outline_loaded: false,
             show_outline: false,
             search: SearchState::default(),
             selection: None,
@@ -303,13 +308,15 @@ impl TintaApp {
                 } else {
                     (612.0, 792.0)
                 };
-                let outline = doc.outline();
                 let key = doc.source().display().to_string();
                 let mem = self.state.per_file.get(&key).cloned();
                 self.doc = Some(doc);
                 self.page_sizes = sizes;
                 self.view_sizes.clear();
-                self.outline = outline;
+                // Outline is lazy: MuPDF's `outlines()` walks the whole tree
+                // (1M markers on `infinito`), so load it on first panel open.
+                self.outline.clear();
+                self.outline_loaded = false;
 
                 let base_page = mem.as_ref().map(|m| m.page).unwrap_or(self.state.last_page);
                 let restored = base_page.min(self.page_count.saturating_sub(1));
@@ -340,8 +347,21 @@ impl TintaApp {
                 self.size_cache.clear();
                 self.view_sizes.clear();
                 self.outline.clear();
+                self.outline_loaded = false;
                 self.error = Some(err.to_string());
             }
+        }
+    }
+
+    /// Load the document outline on demand (first panel open). Idempotent via
+    /// `outline_loaded`; a new document resets the flag in `open`.
+    fn ensure_outline(&mut self) {
+        if self.outline_loaded {
+            return;
+        }
+        self.outline_loaded = true;
+        if let Some(doc) = &self.doc {
+            self.outline = doc.outline();
         }
     }
 
@@ -1136,7 +1156,12 @@ impl eframe::App for TintaApp {
         });
         self.search.active = search_open;
 
-        // Outline panel (animated, toggled with `b`)
+        // Outline panel (animated, toggled with `b`). Lazy load: MuPDF walks
+        // the whole outline tree on first open, so do it here (not in `open`)
+        // to keep opening fast on 1M-marker documents.
+        if self.show_outline && !self.outline_loaded {
+            self.ensure_outline();
+        }
         let mut outline_open = self.show_outline;
         egui::Panel::left("outline")
             .resizable(true)
