@@ -162,12 +162,9 @@ impl<'a> Store<'a> {
         let dict: Dict = dict.clone();
         let n = dict.get_int(b"N").filter(|n| *n >= 0).unwrap_or(0) as usize;
         let first = dict.get_int(b"First").filter(|f| *f >= 0).unwrap_or(0) as usize;
-        let raw = if matches!(dict.get(b"Filter"), Some(Val::Name(name)) if &**name == b"FlateDecode")
-        {
-            decompress::flate_limited(data, 256 * 1024 * 1024)?
-        } else {
-            data.to_vec()
-        };
+        // Decode the /Filter chain (bounded so a zip-bomb can't OOM us).
+        let (filters, parms) = decompress::filter_chain(&dict);
+        let raw = decompress::apply_chain(data, &filters, &parms, decompress::STREAM_BUDGET)?;
         // Header: `n` pairs of (objnum, offset), then the objects.
         // Validate /N and /First against the real buffer before reserving
         // capacity or doing offset arithmetic (hostile headers lie).

@@ -1,7 +1,7 @@
 //! Page content extraction: `/Contents` (single stream or array of streams)
 //! decoded to raw bytes, ready for the content interpreter (Phase 3).
 
-use crate::decompress::flate_limited;
+use crate::decompress;
 use crate::error::{Error, Result};
 use crate::lex::Val;
 use crate::store::Store;
@@ -11,8 +11,9 @@ use crate::store::Store;
 /// ~10 KiB each — far below this).
 const CONTENT_BUDGET: usize = 256 * 1024 * 1024;
 
-/// Decode one content stream object. Only identity and single `FlateDecode`
-/// are supported; anything else errors so callers can fall back to MuPDF.
+/// Decode one content stream object through its `/Filter` chain (identity,
+/// Flate, ASCII85/Hex/RunLength, chains). Anything the engine does not
+/// implement errors so callers fall back to MuPDF honestly.
 fn decode_stream(store: &Store, num: u32) -> Result<Vec<u8>> {
     let v = store
         .get(num)?
@@ -20,20 +21,8 @@ fn decode_stream(store: &Store, num: u32) -> Result<Vec<u8>> {
     let Val::Stream { dict, data, .. } = v else {
         return Err(Error(format!("object {num} is not a stream")));
     };
-    match dict.get(b"Filter") {
-        None => Ok(data.to_vec()),
-        Some(Val::Name(n)) if &**n == b"FlateDecode" => flate_limited(data, CONTENT_BUDGET),
-        // Pluma-style PDFs write the filter as a single-entry array.
-        Some(Val::Array(items)) if items.len() == 1 => match &items[0] {
-            Val::Name(n) if &**n == b"FlateDecode" => flate_limited(data, CONTENT_BUDGET),
-            _ => Err(Error(format!(
-                "object {num}: unsupported /Filter array entry"
-            ))),
-        },
-        _ => Err(Error(format!(
-            "object {num}: unsupported /Filter (only plain or single FlateDecode)"
-        ))),
-    }
+    let (filters, parms) = decompress::filter_chain(&dict);
+    decompress::apply_chain(data, &filters, &parms, CONTENT_BUDGET)
 }
 
 /// Raw bytes of page object `pn`'s content streams, concatenated in order.
