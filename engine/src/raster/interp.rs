@@ -660,8 +660,7 @@ impl Interp {
                 // Paint only inside the active clip region — outside it is
                 // masked away, so cebolla's full-page fills stay O(bbox).
                 // Fused clip-AND + blend in one pass (no buffer copy).
-                let mut raster =
-                    render_region(&device, self.width, self.height, rule, self.clip_bbox);
+                let raster = render_region(&device, self.width, self.height, rule, self.clip_bbox);
                 self.composite_clipped(out, raster.coverage(), self.gs.fill.rgb());
             }
             PaintMode::Stroke => {
@@ -678,8 +677,7 @@ impl Interp {
                 self.composite(out, raster.coverage(), self.gs.stroke.rgb());
             }
             PaintMode::FillStroke(rule) => {
-                let mut raster =
-                    render_region(&device, self.width, self.height, rule, self.clip_bbox);
+                let raster = render_region(&device, self.width, self.height, rule, self.clip_bbox);
                 self.composite_clipped(out, raster.coverage(), self.gs.fill.rgb());
                 let stroked = self.stroke_polys(&device);
                 let mut raster = render_region(
