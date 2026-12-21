@@ -126,6 +126,7 @@ pub fn page_obj(store: &Store, idx: u64) -> Result<u32> {
 pub(crate) fn inherit<'a>(store: &Store<'a>, page: u32, key: &[u8]) -> Result<Option<Val<'a>>> {
     let mut cur = page;
     let mut seen: HashSet<u32> = HashSet::new();
+    seen.insert(page); // the starting node is already inspected; guard cycles
     loop {
         let Some(v) = store.get(cur)? else {
             return Ok(None);

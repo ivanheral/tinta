@@ -194,16 +194,30 @@ fn is_delim(b: u8) -> bool {
     )
 }
 
+/// Recursion-depth cap for nested arrays/dicts. ISO allows deep nesting, but
+/// hostile files (`arbol_hondo`) must not stack-overflow the parser; 256 is
+/// far beyond any real document.
+const MAX_DEPTH: usize = 256;
+/// Generous cap on one name's raw byte length (real names are < 128 bytes);
+/// bounds `nombre_largo`-style monsters without touching real documents.
+const MAX_NAME_LEN: usize = 65536;
+
 pub struct Parser<'a> {
     d: &'a [u8],
     pos: usize,
+    /// Current array/dict nesting depth (see `MAX_DEPTH`).
+    depth: usize,
 }
 
 /// Token-level parser. `next_val` parses complete objects (arrays, dicts,
 /// streams, indirect refs); `next_op` reads one keyword/operator.
 impl<'a> Parser<'a> {
     pub fn new(d: &'a [u8]) -> Self {
-        Self { d, pos: 0 }
+        Self {
+            d,
+            pos: 0,
+            depth: 0,
+        }
     }
 
     pub fn pos(&self) -> usize {
@@ -285,6 +299,10 @@ impl<'a> Parser<'a> {
         match b {
             b'[' => {
                 self.pos += 1;
+                if self.depth >= MAX_DEPTH {
+                    return None; // hostile deep nesting: give up, don't recurse
+                }
+                self.depth += 1;
                 let mut items = Vec::new();
                 loop {
                     self.skip_ws();
@@ -297,10 +315,15 @@ impl<'a> Parser<'a> {
                         Some(_) => items.push(self.next_val()?),
                     }
                 }
+                self.depth -= 1;
                 Some(Val::Array(items))
             }
             b'<' if self.d.get(self.pos + 1) == Some(&b'<') => {
                 self.pos += 2;
+                if self.depth >= MAX_DEPTH {
+                    return None;
+                }
+                self.depth += 1;
                 let mut entries: Vec<(Cow<'a, [u8]>, Val<'a>)> = Vec::new();
                 loop {
                     self.skip_ws();
@@ -317,6 +340,7 @@ impl<'a> Parser<'a> {
                         }
                     }
                 }
+                self.depth -= 1;
                 Some(Val::Dict(Dict(entries)))
             }
             b'(' => Some(Val::Str(self.next_literal_string()?)),
@@ -447,11 +471,13 @@ impl<'a> Parser<'a> {
         }
         self.pos += 1;
         let start = self.pos;
-        while let Some(b) = self.peek() {
-            if is_ws(b) || is_delim(b) {
-                break;
+        let limit = (start + MAX_NAME_LEN).min(self.d.len());
+        while self.pos < limit {
+            match self.peek() {
+                Some(b) if is_ws(b) || is_delim(b) => break,
+                Some(_) => self.pos += 1,
+                None => break,
             }
-            self.pos += 1;
         }
         let raw = &self.d[start..self.pos];
         if raw.contains(&b'#') {
@@ -561,6 +587,15 @@ impl<'a> Parser<'a> {
                         }
                     }
                 }
+                b'\r' => {
+                    // ISO 32000-1 §7.3.4.2: a bare CR or CRLF inside a
+                    // literal string becomes a single LF.
+                    out.push(b'\n');
+                    self.pos += 1;
+                    if self.peek() == Some(b'\n') {
+                        self.pos += 1;
+                    }
+                }
                 _ => {
                     out.push(b);
                     self.pos += 1;
@@ -600,8 +635,10 @@ impl<'a> Parser<'a> {
             i += 2;
         }
         if i < hex.len() {
+            // ISO 32000-1 §7.3.4.3: an odd trailing nibble is padded with a
+            // zero on the right (`<4>` -> 0x40), never doubled.
             let c = (hex[i] as char).to_digit(16)? as u8;
-            out.push(c * 16 + c);
+            out.push(c * 16);
         }
         Some(Cow::Owned(out))
     }
@@ -671,7 +708,7 @@ mod tests {
             _ => panic!(),
         }
         match parse("<4>") {
-            Val::Str(s) => assert_eq!(&*s, b"\x44"), // odd digit doubles
+            Val::Str(s) => assert_eq!(&*s, b"\x40"), // odd digit padded with 0
             _ => panic!(),
         }
         match parse("/Kids") {
@@ -712,5 +749,27 @@ mod tests {
             Val::Dict(d) => assert_eq!(d.get_int(b"A"), Some(2)),
             _ => panic!(),
         }
+    }
+
+    #[test]
+    fn literal_string_cr_normalization() {
+        // ISO 32000-1 §7.3.4.2: a bare CR and a CRLF inside a literal string
+        // each become a single LF.
+        match parse("(a\rb)") {
+            Val::Str(s) => assert_eq!(&*s, b"a\nb"),
+            _ => panic!(),
+        }
+        match parse("(a\r\nb)") {
+            Val::Str(s) => assert_eq!(&*s, b"a\nb"),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn deep_nesting_is_capped() {
+        // Hostile deep nesting must not stack-overflow: past the depth cap
+        // the parser gives up (None) instead of recursing unboundedly.
+        let deep = vec![b'['; 10_000];
+        assert!(Parser::new(&deep).next_val().is_none());
     }
 }

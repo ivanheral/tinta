@@ -2,11 +2,20 @@
 //! (PDF 1.5+), `/Prev` chains with cycle detection. Nothing beyond the xref
 //! stream itself is decompressed at open time.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::decompress;
 use crate::error::{Error, Result};
 use crate::lex::{Parser, Val};
+
+/// Decompressed-size budget for an xref stream (they are small; guards
+/// zip-bomb style `/Length` lies).
+const XREF_FLATE_BUDGET: usize = 64 * 1024 * 1024;
+/// Cap on one `/W` field width in bytes (a field never needs more than 8).
+const MAX_W_FIELD: usize = 8;
+/// Cap on decoded entries per xref stream (real streams have few; bounds the
+/// items buffer regardless of `/Index`/`/Size` claims).
+const MAX_XREF_ITEMS: usize = 1 << 22;
 
 /// One cross-reference entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,17 +33,19 @@ pub enum Entry {
     },
 }
 
-/// Merged xref table indexed by object number.
+/// Merged xref table, stored **sparse** (only real objects): a giant `/Size`
+/// in a hostile file cannot blow up memory, because no dense per-object-number
+/// array is allocated. Missing numbers read as `Free`.
 #[derive(Debug, Clone)]
 pub struct Xref {
-    pub entries: Vec<Entry>,
+    pub entries: HashMap<u32, Entry>,
     /// Catalog object number from the newest trailer/xref-dict `/Root`.
     pub root: Option<u32>,
 }
 
 impl Xref {
     pub fn get(&self, num: u32) -> Option<Entry> {
-        self.entries.get(num as usize).copied()
+        self.entries.get(&num).copied()
     }
 
     /// Load the xref chain starting at `startxref_offset`. Newer sections
@@ -54,13 +65,13 @@ impl Xref {
         if sections.is_empty() {
             return Err(Error("empty xref chain".into()));
         }
-        let size = sections.iter().map(|s| s.size).max().unwrap_or(0) as usize;
-        let mut entries = vec![Entry::Free; size];
+        // Sparse merge, oldest section first so newer ones override. Only real
+        // (non-Free) entries are stored, keeping memory proportional to the
+        // actual object count regardless of `/Size`.
+        let mut entries: HashMap<u32, Entry> = HashMap::new();
         for sec in sections.iter().rev() {
             for (num, e) in &sec.items {
-                if (*num as usize) < entries.len() {
-                    entries[*num as usize] = *e;
-                }
+                entries.insert(*num, *e);
             }
         }
         // Newest section wins for /Root.
@@ -71,7 +82,6 @@ impl Xref {
 
 struct Section {
     items: Vec<(u32, Entry)>,
-    size: u32,
     prev: Option<u64>,
     root: Option<u32>,
 }
@@ -109,7 +119,6 @@ fn parse_table(d: &[u8], off: usize) -> Result<Section> {
     }
     off += 4;
     let mut items = Vec::new();
-    let mut size = 0u32;
     loop {
         off = skip_ws(d, off);
         let Some(start) = read_uint(d, &mut off) else {
@@ -136,14 +145,15 @@ fn parse_table(d: &[u8], off: usize) -> Result<Section> {
                 .ok()
                 .and_then(|s| s.parse::<u16>().ok())
                 .unwrap_or(0);
-            let e = if ent[17] == b'n' && obj_off != 0 {
-                Entry::Norm { off: obj_off, gen }
-            } else {
-                Entry::Free
-            };
-            items.push((start as u32 + i as u32, e));
+            // Only real objects are stored; Free is the default for missing.
+            if !(ent[17] == b'n' && obj_off != 0) {
+                continue;
+            }
+            items.push((
+                (start as u32).saturating_add(i as u32),
+                Entry::Norm { off: obj_off, gen },
+            ));
         }
-        size = size.max(start as u32 + count as u32);
     }
     // Trailer dict (if present) carries /Root.
     let mut root = None;
@@ -156,7 +166,6 @@ fn parse_table(d: &[u8], off: usize) -> Result<Section> {
     }
     Ok(Section {
         items,
-        size,
         prev: None,
         root,
     })
@@ -206,6 +215,9 @@ fn parse_xref_stream(d: &[u8], off: usize) -> Result<Section> {
             let mut it = a.iter().map(|v| v.as_i64().filter(|n| *n >= 0));
             match (it.next(), it.next(), it.next()) {
                 (Some(Some(a)), Some(Some(b)), Some(Some(c))) => {
+                    if a > MAX_W_FIELD as i64 || b > MAX_W_FIELD as i64 || c > MAX_W_FIELD as i64 {
+                        return Err(Error("/W field wider than 8 bytes".into()));
+                    }
                     [a as usize, b as usize, c as usize]
                 }
                 _ => return Err(Error("malformed /W".into())),
@@ -221,10 +233,15 @@ fn parse_xref_stream(d: &[u8], off: usize) -> Result<Section> {
                 let Some(c) = it.next() else {
                     return Err(Error("odd /Index".into()));
                 };
-                out.push((
-                    s.as_i64().filter(|n| *n >= 0).unwrap_or(0) as u32,
-                    c.as_i64().filter(|n| *n >= 0).unwrap_or(0) as u32,
-                ));
+                let s = s
+                    .as_i64()
+                    .filter(|n| *n >= 0)
+                    .ok_or_else(|| Error("negative /Index start".into()))?;
+                let c = c
+                    .as_i64()
+                    .filter(|n| *n >= 0)
+                    .ok_or_else(|| Error("negative /Index count".into()))?;
+                out.push((s as u32, c as u32));
             }
             if out.is_empty() {
                 vec![(0, size)]
@@ -254,13 +271,20 @@ fn parse_xref_stream(d: &[u8], off: usize) -> Result<Section> {
     let Some(start_rel) = p.enter_stream() else {
         return Err(Error("xref stream data missing".into()));
     };
-    let start = off + start_rel;
-    let end = start + len;
+    let Some(start) = off.checked_add(start_rel) else {
+        return Err(Error("xref stream offset overflow".into()));
+    };
+    let Some(end) = start.checked_add(len) else {
+        return Err(Error("xref stream length overflow".into()));
+    };
     if end > d.len() {
         return Err(Error("xref stream length beyond EOF".into()));
     }
-    let raw = decompress::flate(&d[start..end])?;
-    let entry_size: usize = w.iter().sum();
+    let raw = decompress::flate_limited(&d[start..end], XREF_FLATE_BUDGET)?;
+    let entry_size: usize = w
+        .iter()
+        .try_fold(0usize, |acc, &x| acc.checked_add(x))
+        .ok_or_else(|| Error("/W overflow".into()))?;
     let mut items = Vec::new();
     let mut pos = 0;
     for (istart, icount) in index {
@@ -270,6 +294,7 @@ fn parse_xref_stream(d: &[u8], off: usize) -> Result<Section> {
             }
             let (t, f1, f2) = decode_row(&raw[pos..pos + entry_size], w);
             pos += entry_size;
+            // Only real objects are stored; type 0 (Free) is the default.
             let e = match t {
                 1 => Entry::Norm {
                     off: f1,
@@ -279,18 +304,16 @@ fn parse_xref_stream(d: &[u8], off: usize) -> Result<Section> {
                     stm: f1 as u32,
                     idx: f2 as u32,
                 },
-                _ => Entry::Free,
+                _ => continue,
             };
+            if items.len() >= MAX_XREF_ITEMS {
+                break;
+            }
             items.push((istart.saturating_add(i), e));
         }
     }
     let root = dict.get_ref(b"Root").map(|(n, _)| n);
-    Ok(Section {
-        items,
-        size,
-        prev,
-        root,
-    })
+    Ok(Section { items, prev, root })
 }
 
 fn decode_row(row: &[u8], w: [usize; 3]) -> (u8, u64, u64) {

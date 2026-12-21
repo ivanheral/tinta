@@ -94,9 +94,9 @@ const PAR_ROWS_PER_THREAD: usize = 64;
 
 /// Split rows `[y0, y1)` of a strided buffer (row width `w`) into bands and
 /// apply `f(row_start, band)` to each band. Bands touch disjoint rows, so
-/// they can run on separate threads; small work stays sequential. The result
-/// is deterministic: each row depends only on the edges/pixels it covers,
-/// never on the band split.
+/// they run on rayon's **persistent** global pool (no per-call thread spawn);
+/// small work stays sequential. The result is deterministic: each row depends
+/// only on the edges/pixels it covers and its band index, never on scheduling.
 pub(crate) fn row_bands<T: Send>(
     data: &mut [T],
     y0: usize,
@@ -104,6 +104,7 @@ pub(crate) fn row_bands<T: Send>(
     w: usize,
     f: &(dyn Fn(usize, &mut [T]) + Sync),
 ) {
+    use rayon::prelude::*;
     let rows = y1.saturating_sub(y0);
     if rows == 0 || w == 0 {
         return;
@@ -117,18 +118,12 @@ pub(crate) fn row_bands<T: Send>(
         return;
     }
     let band = rows.div_ceil(threads);
-    let mut parts = data[y0 * w..y1 * w].chunks_mut(band * w);
-    std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(threads);
-        for i in 0.. {
-            let Some(part) = parts.next() else { break };
-            let row0 = y0 + i * band;
-            handles.push(s.spawn(move || f(row0, part)));
-        }
-        for h in handles {
-            h.join().expect("row band panic");
-        }
-    });
+    // par_chunks_mut yields ceil(rows/band) <= threads chunks, in order; the
+    // row start is derived from the chunk index, so output is scheduling-proof.
+    data[y0 * w..y1 * w]
+        .par_chunks_mut(band * w)
+        .enumerate()
+        .for_each(|(i, part)| f(y0 + i * band, part));
 }
 
 /// Sweep scanlines `[ra, rb)` against `edges` (sorted by `ymin`) and

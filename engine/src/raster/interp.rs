@@ -520,9 +520,9 @@ impl Interp {
             // Operators the v1 engine does not paint (text, inline images,
             // XObjects, transparency, marked content): hard error so the
             // caller falls back to MuPDF instead of rendering a blank page.
-            b"BT" | b"ET" | b"Tf" | b"Td" | b"TD" | b"Tm" | b"T*" | b"Tj" | b"TJ"
-            | b"'" | b"\"" | b"BI" | b"ID" | b"EI" | b"Do" | b"BDC" | b"BMC" | b"EMC"
-            | b"BX" | b"EX" | b"MP" | b"DP" | b"gs" => self.unsupported(op),
+            b"BT" | b"ET" | b"Tf" | b"Td" | b"TD" | b"Tm" | b"T*" | b"Tj" | b"TJ" | b"'"
+            | b"\"" | b"BI" | b"ID" | b"EI" | b"Do" | b"BDC" | b"BMC" | b"EMC" | b"BX" | b"EX"
+            | b"MP" | b"DP" | b"gs" => self.unsupported(op),
             b"sh" => self.op_sh(args, out),
             _ => {}
         }
@@ -845,40 +845,20 @@ impl Interp {
     }
 
     fn transform_subs(&self, subs: &[SubPath]) -> Vec<SubPath> {
+        use rayon::prelude::*;
         let ctm = self.gs.ctm;
-        // Point transforms are independent: chunk across threads when the
-        // path set is big enough to pay for spawning (cebolla/guiones/ovillo).
-        let n = subs.len();
-        let threads = if n >= 256 {
-            std::thread::available_parallelism()
-                .map(|p| p.get())
-                .unwrap_or(1)
-                .min(16)
-                .min(n / 64 + 1)
-        } else {
-            1
-        };
-        if threads <= 1 {
-            return subs
-                .iter()
+        // Point transforms are independent: rayon's persistent pool splits big
+        // path sets across workers (cebolla/guiones/ovillo). The order-
+        // preserving collect keeps the result byte-deterministic.
+        if subs.len() >= 256 {
+            subs.par_iter()
                 .map(|s| SubPath::new(s.pts.iter().map(|p| ctm.apply(p.x, p.y)).collect()))
-                .collect();
+                .collect()
+        } else {
+            subs.iter()
+                .map(|s| SubPath::new(s.pts.iter().map(|p| ctm.apply(p.x, p.y)).collect()))
+                .collect()
         }
-        let mut parts: Vec<Vec<SubPath>> = (0..threads).map(|_| Vec::new()).collect();
-        std::thread::scope(|s| {
-            for (t, part) in parts.iter_mut().enumerate() {
-                s.spawn(move || {
-                    let lo = n * t / threads;
-                    let hi = n * (t + 1) / threads;
-                    for sub in &subs[lo..hi] {
-                        part.push(SubPath::new(
-                            sub.pts.iter().map(|p| ctm.apply(p.x, p.y)).collect(),
-                        ));
-                    }
-                });
-            }
-        });
-        parts.into_iter().flatten().collect()
     }
 
     fn device_subs(&self) -> Vec<SubPath> {
@@ -926,7 +906,12 @@ impl Interp {
         let first_clip = self.clip_mask.is_none();
         // Copy-on-write: if a `q` snapshot shares the mask, copy before
         // mutating so the saved state is untouched.
-        if !first_clip && self.clip_mask.as_ref().is_some_and(|a| Arc::strong_count(a) > 1) {
+        if !first_clip
+            && self
+                .clip_mask
+                .as_ref()
+                .is_some_and(|a| Arc::strong_count(a) > 1)
+        {
             let old = self.clip_mask.take().unwrap();
             self.clip_mask = Some(Arc::from(old.to_vec()));
         }
@@ -964,9 +949,8 @@ impl Interp {
                         let b_rel = r * w;
                         let b_abs = (row0 + r) * w;
                         for x in x0..x1 {
-                            band[b_rel + x] = ((band[b_rel + x] as u32
-                                * cov_mask[b_abs + x] as u32)
-                                / 255) as u8;
+                            band[b_rel + x] =
+                                ((band[b_rel + x] as u32 * cov_mask[b_abs + x] as u32) / 255) as u8;
                         }
                     }
                 }),
@@ -1143,17 +1127,8 @@ impl Interp {
     /// this with the duty-cycle dash engine + proper joins/caps. Segment
     /// quads are independent: chunked across threads for big paths.
     fn stroke_polys(&self, device: &[SubPath]) -> Vec<SubPath> {
+        use rayon::prelude::*;
         let lw = (self.gs.line_width * self.gs.ctm.scale()) / 2.0;
-        let n = device.len();
-        let threads = if n >= 64 {
-            std::thread::available_parallelism()
-                .map(|p| p.get())
-                .unwrap_or(1)
-                .min(16)
-                .min(n / 16 + 1)
-        } else {
-            1
-        };
         let quads = |a: Point, b: Point| {
             let dx = b.x - a.x;
             let dy = b.y - a.y;
@@ -1186,7 +1161,21 @@ impl Interp {
                 },
             ]))
         };
-        if threads <= 1 {
+        // Segment quads are independent: rayon's persistent pool for big
+        // paths. map+flatten (order-preserving) keeps the polygon order — and
+        // therefore the rendered output — deterministic.
+        if device.len() >= 64 {
+            device
+                .par_iter()
+                .map(|sub| {
+                    sub.pts
+                        .windows(2)
+                        .filter_map(|w| quads(w[0], w[1]))
+                        .collect::<Vec<SubPath>>()
+                })
+                .flatten()
+                .collect()
+        } else {
             let mut polys = Vec::new();
             for sub in device {
                 for w in sub.pts.windows(2) {
@@ -1195,25 +1184,8 @@ impl Interp {
                     }
                 }
             }
-            return polys;
+            polys
         }
-        let mut parts: Vec<Vec<SubPath>> = (0..threads).map(|_| Vec::new()).collect();
-        std::thread::scope(|s| {
-            for (t, part) in parts.iter_mut().enumerate() {
-                s.spawn(move || {
-                    let lo = n * t / threads;
-                    let hi = n * (t + 1) / threads;
-                    for sub in &device[lo..hi] {
-                        for w in sub.pts.windows(2) {
-                            if let Some(q) = quads(w[0], w[1]) {
-                                part.push(q);
-                            }
-                        }
-                    }
-                });
-            }
-        });
-        parts.into_iter().flatten().collect()
     }
 
     fn composite(&self, out: &mut Rgb, cov: &[u8], rgb: [u8; 3]) {

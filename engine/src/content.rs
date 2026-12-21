@@ -52,7 +52,13 @@ pub fn page_contents(store: &Store, pn: u32) -> Result<Vec<u8>> {
             let mut out = Vec::new();
             for it in items {
                 if let Val::Ref(rn, _) = it {
-                    out.extend_from_slice(&decode_stream(store, *rn)?);
+                    let s = decode_stream(store, *rn)?;
+                    // Cumulative global budget: a page with many streams must
+                    // not bypass the per-stream cap.
+                    if out.len().saturating_add(s.len()) > CONTENT_BUDGET {
+                        return Err(Error("page content exceeds budget".into()));
+                    }
+                    out.extend_from_slice(&s);
                 }
             }
             Ok(out)

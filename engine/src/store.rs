@@ -65,7 +65,10 @@ impl StmCache {
     fn put(&mut self, stm: u32, blob: Rc<CachedStm>) {
         blob.last_used.set(self.clock);
         self.clock += 1;
-        self.blobs.insert(stm, Rc::clone(&blob));
+        // Replacing an existing key must not double-count its bytes.
+        if let Some(old) = self.blobs.insert(stm, Rc::clone(&blob)) {
+            self.used = self.used.saturating_sub(old.data.len());
+        }
         self.used += blob.data.len();
         while self.used > self.budget {
             let Some(victim) = self
@@ -121,7 +124,7 @@ impl<'a> Store<'a> {
                 let Some(&(_, off)) = blob.index.get(idx as usize) else {
                     return Ok(None);
                 };
-                let pos = blob.first + off as usize;
+                let pos = blob.first.saturating_add(off as usize);
                 if pos >= blob.data.len() {
                     return Ok(None);
                 }
@@ -166,8 +169,11 @@ impl<'a> Store<'a> {
             data.to_vec()
         };
         // Header: `n` pairs of (objnum, offset), then the objects.
+        // Validate /N and /First against the real buffer before reserving
+        // capacity or doing offset arithmetic (hostile headers lie).
+        let first = first.min(raw.len());
         let mut p = Parser::new(&raw);
-        let mut index = Vec::with_capacity(n);
+        let mut index = Vec::with_capacity(n.min(4096));
         for _ in 0..n {
             let Some(Val::Int(obj_num)) = p.next_val() else {
                 break;
