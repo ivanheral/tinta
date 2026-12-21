@@ -15,6 +15,7 @@ use crate::error::{Error, Result};
 use crate::lex::{Parser, Val};
 use crate::shade::Shading;
 use fearless_simd::{f64x4, SimdBase};
+use std::sync::Arc;
 
 /// 2x3 CTM stored row-major: `[a, b, c, d, e, f]`.
 /// Point map: `x' = a*x + c*y + e`, `y' = b*x + d*y + f`.
@@ -87,11 +88,17 @@ impl Color {
 struct GState {
     ctm: Ctm,
     line_width: f64,
-    dash: Vec<f64>,
+    /// Dash array, shared via `Arc` so `q`/`Q` save/restore is O(1) (the
+    /// arena's `guion_q` monster hammers deep `q` nesting).
+    dash: Arc<[f64]>,
     dash_phase: f64,
     cap: i64,
     join: i64,
     miter: f64,
+    /// Current fill/stroke colorspace ids (0 gray, 1 rgb, 2 cmyk), set by
+    /// `CS`/`cs` and implicitly by `G`/`RG`/`K` family operators.
+    fill_cs: u8,
+    stroke_cs: u8,
     fill: Color,
     stroke: Color,
 }
@@ -101,11 +108,13 @@ impl Default for GState {
         Self {
             ctm: Ctm::ID,
             line_width: 1.0,
-            dash: Vec::new(),
+            dash: Vec::new().into(),
             dash_phase: 0.0,
             cap: 0,
             join: 0,
             miter: 10.0,
+            fill_cs: 0,
+            stroke_cs: 0,
             fill: Color {
                 cs: 0,
                 v: [0.0, 0.0, 0.0, 0.0],
@@ -149,8 +158,15 @@ impl Rgb {
     }
 }
 
-/// Saved clip state (accumulated mask + region), for `q`/`Q` snapshots.
-type ClipSnapshot = (Option<Vec<u8>>, Option<(f64, f64, f64, f64)>);
+/// Saved clip state (accumulated mask + region), for `q`/`Q` snapshots. The
+/// mask is an `Arc` so `q` shares it (copy-on-write on the next `W`) instead
+/// of deep-copying — and so `q` never drops the active clip.
+type ClipSnapshot = (Option<Arc<[u8]>>, Option<(f64, f64, f64, f64)>);
+
+/// Cap on `q` nesting depth. Deep `q`/clip monsters (`guion_q`, `clip_hondo`)
+/// must not grow the state/clip stacks without bound; beyond the cap further
+/// `q` are no-ops (their matching `Q` still pops what was saved).
+const Q_DEPTH_CAP: usize = 4096;
 
 pub struct Interp {
     width: u32,
@@ -159,8 +175,9 @@ pub struct Interp {
     stack: Vec<GState>,
     /// Accumulated clip coverage: the intersection of every active `W`
     /// (subsystem K, v1 — one full-page mask instead of re-rendering each
-    /// clip path per paint; cebolla's 100k clips stay linear).
-    clip_mask: Option<Vec<u8>>,
+    /// clip path per paint; cebolla's 100k clips stay linear). Shared via
+    /// `Arc` for O(1) `q`/`Q` save/restore with copy-on-write on `W`.
+    clip_mask: Option<Arc<[u8]>>,
     /// Device-space bbox of `clip_mask`; pixels outside are clipped out.
     clip_bbox: Option<(f64, f64, f64, f64)>,
     /// (mask, bbox) snapshots saved by `q`, restored by `Q`.
@@ -169,9 +186,6 @@ pub struct Interp {
     path: Vec<Point>,
     /// Completed subpaths of the current path.
     subs: Vec<SubPath>,
-    /// Last cubic's control points (for `v`/`y` reflection).
-    last_c1: Option<Point>,
-    last_c2: Option<Point>,
     /// The page's resolved shadings (owned; `sh` looks them up by name).
     shadings: Vec<Shading>,
     /// First hard failure (unsupported shading): `run` propagates it so the
@@ -191,8 +205,6 @@ impl Interp {
             clip_stack: Vec::new(),
             path: Vec::new(),
             subs: Vec::new(),
-            last_c1: None,
-            last_c2: None,
             shadings: Vec::new(),
             err: None,
         }
@@ -217,6 +229,9 @@ impl Interp {
                 Val::Op(op) => {
                     self.dispatch(&op, &args, &mut out);
                     args.clear();
+                    if self.err.is_some() {
+                        break; // hard failure: stop parsing, fall back to MuPDF
+                    }
                 }
                 other => args.push(other),
             }
@@ -248,15 +263,11 @@ impl Interp {
                 if let (Some(x), Some(y)) = (self.num(args, 0), self.num(args, 1)) {
                     self.flush_sub();
                     self.path = vec![Point { x, y }];
-                    self.last_c1 = None;
-                    self.last_c2 = None;
                 }
             }
             b"l" => {
                 if let (Some(x), Some(y)) = (self.num(args, 0), self.num(args, 1)) {
                     self.path.push(Point { x, y });
-                    self.last_c1 = None;
-                    self.last_c2 = None;
                 }
             }
             b"c" => {
@@ -265,38 +276,22 @@ impl Interp {
                     let c1 = Point { x: x1, y: y1 };
                     let c2 = Point { x: x2, y: y2 };
                     self.flatten_cubic(start, c1, c2, Point { x: x3, y: y3 });
-                    self.last_c1 = Some(c1);
-                    self.last_c2 = Some(c2);
                 }
             }
             b"v" | b"y" => {
-                if let Some([x2, y2, x3, y3]) = self.nums2(args, 4) {
+                // ISO 32000-1 §8.5.2.3 / Table 109: no reflection. `v x2 y2 x3 y3`
+                // uses the current point and (x2,y2) as control points;
+                // `y x1 y1 x3 y3` uses (x1,y1) and the endpoint (x3,y3), so its
+                // second control point coincides with the final point.
+                if let Some([a, b, c, d]) = self.nums2(args, 4) {
                     let cur = self.path.last().copied().unwrap_or(Point::default());
-                    let c2 = Point { x: x2, y: y2 };
-                    let c3 = Point { x: x3, y: y3 };
-                    // `v` reflects the previous second control point; `y`
-                    // reflects the previous second control too but takes the
-                    // first control as given (ISO 32000-1 §8.5.2.3.3/4).
-                    let c1 = if op == b"v" {
-                        match self.last_c2 {
-                            Some(prev) => Point {
-                                x: 2.0 * cur.x - prev.x,
-                                y: 2.0 * cur.y - prev.y,
-                            },
-                            None => cur,
-                        }
+                    let end = Point { x: c, y: d };
+                    let (c1, c2) = if op == b"v" {
+                        (cur, Point { x: a, y: b })
                     } else {
-                        match self.last_c1 {
-                            Some(prev) => Point {
-                                x: 2.0 * cur.x - prev.x,
-                                y: 2.0 * cur.y - prev.y,
-                            },
-                            None => cur,
-                        }
+                        (Point { x: a, y: b }, end)
                     };
-                    self.flatten_cubic(cur, c1, c2, c3);
-                    self.last_c1 = Some(c1);
-                    self.last_c2 = Some(c2);
+                    self.flatten_cubic(cur, c1, c2, end);
                 }
             }
             b"re" => {
@@ -314,8 +309,6 @@ impl Interp {
                         Point { x, y: y + h },
                         Point { x, y },
                     ];
-                    self.last_c1 = None;
-                    self.last_c2 = None;
                 }
             }
             b"h" => {
@@ -352,25 +345,30 @@ impl Interp {
             b"s" => {
                 // Close every subpath, then stroke.
                 self.flush_sub();
-                for s in self.subs.iter_mut() {
-                    if let (Some(first), Some(last)) =
-                        (s.pts.first().copied(), s.pts.last().copied())
-                    {
-                        if first.x != last.x || first.y != last.y {
-                            s.pts.push(first);
-                        }
-                    }
-                }
+                self.close_subpaths();
                 self.paint(out, PaintMode::Stroke);
             }
-            b"B" => self.paint(out, PaintMode::FillStroke(FillRule::Nonzero)),
-            b"B*" => self.paint(out, PaintMode::FillStroke(FillRule::EvenOdd)),
-            b"b" => self.paint(out, PaintMode::FillStroke(FillRule::Nonzero)),
-            b"b*" => self.paint(out, PaintMode::FillStroke(FillRule::EvenOdd)),
+            b"B" | b"b" => {
+                // Close every subpath, then fill and stroke.
+                self.flush_sub();
+                self.close_subpaths();
+                self.paint(out, PaintMode::FillStroke(FillRule::Nonzero));
+            }
+            b"B*" | b"b*" => {
+                self.flush_sub();
+                self.close_subpaths();
+                self.paint(out, PaintMode::FillStroke(FillRule::EvenOdd));
+            }
             b"q" => {
-                self.stack.push(self.gs.clone());
-                self.clip_stack
-                    .push((self.clip_mask.take(), self.clip_bbox));
+                // Save (share) the current state — clip included — restored
+                // by `Q`. The old `clip_mask.take()` dropped the active clip,
+                // so paints between `q` and `Q` ignored it. Depth-capped:
+                // deeper `q` are no-ops (guion_q/clip_hondo stay bounded).
+                if self.stack.len() < Q_DEPTH_CAP {
+                    self.stack.push(self.gs.clone());
+                    self.clip_stack
+                        .push((self.clip_mask.clone(), self.clip_bbox));
+                }
             }
             b"Q" => {
                 if let Some(gs) = self.stack.pop() {
@@ -407,7 +405,7 @@ impl Interp {
                     Some(Val::Array(arr)) => {
                         self.gs.dash = arr.iter().filter_map(|v| v.as_f64()).collect()
                     }
-                    _ => self.gs.dash.clear(),
+                    _ => self.gs.dash = Vec::new().into(),
                 }
             }
             b"G" | b"g" => {
@@ -418,8 +416,10 @@ impl Interp {
                     };
                     if op == b"G" {
                         self.gs.stroke = c;
+                        self.gs.stroke_cs = 0;
                     } else {
                         self.gs.fill = c;
+                        self.gs.fill_cs = 0;
                     }
                 }
             }
@@ -431,8 +431,10 @@ impl Interp {
                     };
                     if op == b"RG" {
                         self.gs.stroke = c;
+                        self.gs.stroke_cs = 1;
                     } else {
                         self.gs.fill = c;
+                        self.gs.fill_cs = 1;
                     }
                 }
             }
@@ -444,15 +446,97 @@ impl Interp {
                     };
                     if op == b"K" {
                         self.gs.stroke = c4;
+                        self.gs.stroke_cs = 2;
                     } else {
                         self.gs.fill = c4;
+                        self.gs.fill_cs = 2;
                     }
                 }
             }
-            // Text operators (BT/ET/Tf/...) are skipped in v1; glyph LOD and
-            // text rasterization land in a later Phase 2 increment.
+            b"CS" | b"cs" => {
+                // Set the stroke (CS) / fill (cs) colorspace. Only device
+                // spaces are supported; anything else is a hard error so the
+                // caller falls back to MuPDF (no silent blank paint).
+                let cs = match args.first() {
+                    Some(Val::Name(n)) => match n.as_ref() {
+                        b"DeviceGray" => Some(0),
+                        b"DeviceRGB" => Some(1),
+                        b"DeviceCMYK" => Some(2),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match cs {
+                    Some(c) => {
+                        if op == b"CS" {
+                            self.gs.stroke_cs = c;
+                        } else {
+                            self.gs.fill_cs = c;
+                        }
+                    }
+                    None => self.unsupported(op),
+                }
+            }
+            b"SC" | b"sc" | b"SCN" | b"scn" => {
+                // Set the stroke (SC/SCN) / fill (sc/scn) color using the
+                // current colorspace's component count (gray 1, rgb 3, cmyk 4).
+                let stroke = op == b"SC" || op == b"SCN";
+                let cs = if stroke {
+                    self.gs.stroke_cs
+                } else {
+                    self.gs.fill_cs
+                };
+                let n = match cs {
+                    0 => 1,
+                    1 => 3,
+                    _ => 4,
+                };
+                if args.len() < n {
+                    self.unsupported(op);
+                    return;
+                }
+                let mut v = [0.0; 4];
+                let mut ok = true;
+                for (i, slot) in v.iter_mut().enumerate().take(n) {
+                    match self.num(args, i) {
+                        Some(x) => *slot = x,
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    self.unsupported(op);
+                    return;
+                }
+                let color = Color { cs, v };
+                if stroke {
+                    self.gs.stroke = color;
+                } else {
+                    self.gs.fill = color;
+                }
+            }
+            // Operators the v1 engine does not paint (text, inline images,
+            // XObjects, transparency, marked content): hard error so the
+            // caller falls back to MuPDF instead of rendering a blank page.
+            b"BT" | b"ET" | b"Tf" | b"Td" | b"TD" | b"Tm" | b"T*" | b"Tj" | b"TJ"
+            | b"'" | b"\"" | b"BI" | b"ID" | b"EI" | b"Do" | b"BDC" | b"BMC" | b"EMC"
+            | b"BX" | b"EX" | b"MP" | b"DP" | b"gs" => self.unsupported(op),
             b"sh" => self.op_sh(args, out),
             _ => {}
+        }
+    }
+
+    /// Record the first hard failure (unsupported operator/resource): the
+    /// caller reads it from `run` and falls back to MuPDF. Tolerant skips
+    /// (malformed tokens) never call this.
+    fn unsupported(&mut self, op: &[u8]) {
+        if self.err.is_none() {
+            self.err = Some(Error(format!(
+                "unsupported content feature: {}",
+                String::from_utf8_lossy(op)
+            )));
         }
     }
 
@@ -518,7 +602,9 @@ impl Interp {
         let sw = 3 * w;
         let comps = sh.comps;
         let domain = sh.domain.clone();
-        let extend = sh.extend;
+        // Type-1 shadings have no `/Extend` (that key belongs to type 2/3);
+        // inputs outside the domain are simply not painted.
+        let extend = [false, false];
         let mask = self.clip_mask.as_ref();
         row_bands(
             &mut out.data,
@@ -552,43 +638,47 @@ impl Interp {
                                         ok[k] = true;
                                     }
                                 }
-                                let vx = f64x4::from_slice(simd, &xs);
-                                let vy = f64x4::from_slice(simd, &ys);
-                                if let Ok(outv) =
-                                    func.eval_simd(&vx, &vy, &mut st, comps)
-                                {
-                                    let c0 = outv[0].to_array();
-                                    let c1 = outv[1].to_array();
-                                    let c2 = outv[2].to_array();
-                                    let c3 = outv[3].to_array();
-                                    for k in 0..4 {
-                                        if !ok[k] {
-                                            continue;
-                                        }
-                                        let xx = x + k;
-                                        let c = match mask {
-                                            Some(m) => m[(row0 + r) * w + xx],
-                                            None => 255,
-                                        };
-                                        if c == 0 {
-                                            continue;
-                                        }
-                                        let rgb = Color {
-                                            cs: match comps {
-                                                1 => 0,
-                                                3 => 1,
-                                                _ => 2,
-                                            },
-                                            v: [c0[k], c1[k], c2[k], c3[k]],
-                                        }
-                                        .rgb();
-                                        let iv = (255 - c) as u32;
-                                        let ci = c as u32;
-                                        for ch in 0..3 {
-                                            let dst = band[b_rgb + xx * 3 + ch] as u32;
-                                            band[b_rgb + xx * 3 + ch] =
-                                                ((dst * iv + rgb[ch] as u32 * ci + 127) / 255)
-                                                    as u8;
+                                // Skip the function plan entirely when no lane
+                                // is inside the domain (boundary pixels).
+                                if ok[0] || ok[1] || ok[2] || ok[3] {
+                                    let vx = f64x4::from_slice(simd, &xs);
+                                    let vy = f64x4::from_slice(simd, &ys);
+                                    if let Ok(outv) =
+                                        func.eval_simd(&vx, &vy, &mut st, comps)
+                                    {
+                                        let c0 = outv[0].to_array();
+                                        let c1 = outv[1].to_array();
+                                        let c2 = outv[2].to_array();
+                                        let c3 = outv[3].to_array();
+                                        for k in 0..4 {
+                                            if !ok[k] {
+                                                continue;
+                                            }
+                                            let xx = x + k;
+                                            let c = match mask {
+                                                Some(m) => m[(row0 + r) * w + xx],
+                                                None => 255,
+                                            };
+                                            if c == 0 {
+                                                continue;
+                                            }
+                                            let rgb = Color {
+                                                cs: match comps {
+                                                    1 => 0,
+                                                    3 => 1,
+                                                    _ => 2,
+                                                },
+                                                v: [c0[k], c1[k], c2[k], c3[k]],
+                                            }
+                                            .rgb();
+                                            let iv = (255 - c) as u32;
+                                            let ci = c as u32;
+                                            for ch in 0..3 {
+                                                let dst = band[b_rgb + xx * 3 + ch] as u32;
+                                                band[b_rgb + xx * 3 + ch] =
+                                                    ((dst * iv + rgb[ch] as u32 * ci + 127) / 255)
+                                                        as u8;
+                                            }
                                         }
                                     }
                                 }
@@ -726,6 +816,18 @@ impl Interp {
         }
     }
 
+    /// Close every completed subpath (append the first point if open), per
+    /// ISO 32000-1 for the `s`/`b`/`B` painting operators.
+    fn close_subpaths(&mut self) {
+        for s in self.subs.iter_mut() {
+            if let (Some(first), Some(last)) = (s.pts.first().copied(), s.pts.last().copied()) {
+                if first.x != last.x || first.y != last.y {
+                    s.pts.push(first);
+                }
+            }
+        }
+    }
+
     /// Adaptive cubic flattening (0.25 px device-space chord tolerance),
     /// iterative subdivision on an explicit stack.
     fn flatten_cubic(&mut self, p0: Point, c1: Point, c2: Point, p1: Point) {
@@ -810,6 +912,7 @@ impl Interp {
         // Render the mask only inside the new clip's bbox — painting outside
         // it is invisible, so cebolla's shrinking circles stay cheap.
         let mask = render_region(device, self.width, self.height, rule, Some(new_region));
+        let (width, height) = (self.width, self.height);
         let region = match self.clip_bbox {
             Some(a) => (
                 a.0.max(new_region.0),
@@ -819,44 +922,55 @@ impl Interp {
             ),
             None => new_region,
         };
-        match self.clip_mask.as_mut() {
-            None => {
-                // First clip: the new mask, zeroed outside its region.
-                let mut acc = mask.coverage().to_vec();
-                zero_outside(&mut acc, self.width, self.height, new_region);
-                self.clip_mask = Some(acc);
+        let old_bbox = self.clip_bbox;
+        let first_clip = self.clip_mask.is_none();
+        // Copy-on-write: if a `q` snapshot shares the mask, copy before
+        // mutating so the saved state is untouched.
+        if !first_clip && self.clip_mask.as_ref().is_some_and(|a| Arc::strong_count(a) > 1) {
+            let old = self.clip_mask.take().unwrap();
+            self.clip_mask = Some(Arc::from(old.to_vec()));
+        }
+        if first_clip {
+            // First clip: the new mask, zeroed outside its region.
+            let mut acc = mask.coverage().to_vec();
+            zero_outside(&mut acc, width, height, new_region);
+            self.clip_mask = Some(Arc::from(acc));
+        } else {
+            // Uniquely-owned accumulated mask: intersect in place.
+            let acc = self
+                .clip_mask
+                .as_mut()
+                .and_then(|a| Arc::get_mut(a))
+                .expect("clip mask uniquely owned after COW");
+            // Zero the old region's pixels the new path does not cover.
+            if let Some(old) = old_bbox {
+                zero_between(acc, width, old, new_region);
             }
-            Some(acc) => {
-                // Zero the old region's pixels the new path does not cover.
-                if let Some(old) = self.clip_bbox {
-                    zero_between(acc, self.width, old, new_region);
-                }
-                // AND within the intersection region.
-                let x0 = region.0 as usize;
-                let y0 = region.1 as usize;
-                let x1 = (region.2 as usize).min(self.width as usize);
-                let y1 = (region.3 as usize).min(self.height as usize);
-                let w = self.width as usize;
-                let cov_mask = mask.coverage();
-                row_bands(
-                    acc,
-                    y0,
-                    y1,
-                    w,
-                    &(|row0, band| {
-                        let rows = band.len() / w;
-                        for r in 0..rows {
-                            let b_rel = r * w;
-                            let b_abs = (row0 + r) * w;
-                            for x in x0..x1 {
-                                band[b_rel + x] = ((band[b_rel + x] as u32
-                                    * cov_mask[b_abs + x] as u32)
-                                    / 255) as u8;
-                            }
+            // AND within the intersection region.
+            let x0 = region.0 as usize;
+            let y0 = region.1 as usize;
+            let x1 = (region.2 as usize).min(width as usize);
+            let y1 = (region.3 as usize).min(height as usize);
+            let w = width as usize;
+            let cov_mask = mask.coverage();
+            row_bands(
+                acc,
+                y0,
+                y1,
+                w,
+                &(|row0, band| {
+                    let rows = band.len() / w;
+                    for r in 0..rows {
+                        let b_rel = r * w;
+                        let b_abs = (row0 + r) * w;
+                        for x in x0..x1 {
+                            band[b_rel + x] = ((band[b_rel + x] as u32
+                                * cov_mask[b_abs + x] as u32)
+                                / 255) as u8;
                         }
-                    }),
-                );
-            }
+                    }
+                }),
+            );
         }
         self.clip_bbox = Some(region);
     }
@@ -1241,6 +1355,11 @@ fn subpath_bbox(subs: &[SubPath]) -> Option<(f64, f64, f64, f64)> {
     let mut bbox: Option<(f64, f64, f64, f64)> = None;
     for s in subs {
         for p in &s.pts {
+            // Guard: NaN/Inf coordinates must not poison the bbox (a single
+            // non-finite point is skipped; the rest still bound the path).
+            if !p.x.is_finite() || !p.y.is_finite() {
+                continue;
+            }
             bbox = Some(match bbox {
                 None => (p.x, p.y, p.x, p.y),
                 Some((x0, y0, x1, y1)) => (x0.min(p.x), y0.min(p.y), x1.max(p.x), y1.max(p.y)),
@@ -1448,17 +1567,67 @@ mod tests {
     }
 
     #[test]
-    fn sh_extend_reflects() {
+    fn sh_type1_ignores_extend() {
+        // Type-1 shadings have no /Extend (that key belongs to type 2/3):
+        // out-of-domain pixels stay white even when the dict carries
+        // /Extend [true true].
         let sh = sh_test_shading("pop pop 0 1 0", &[0.0, 10.0, 0.0, 10.0], [true, true]);
         let img = Interp::with_shadings(20, 20, &[sh])
             .run(b"/Sh sh")
             .expect("run");
-        assert_eq!(img.pixel(15, 5), [0, 255, 0]); // reflected back inside
+        assert_eq!(img.pixel(15, 5), [255, 255, 255]); // outside [0,10] -> not painted
+        assert_eq!(img.pixel(5, 5), [0, 255, 0]); // inside -> green
     }
 
     #[test]
     fn sh_unknown_name_errors() {
         // Unknown shadings are a hard error (MuPDF fallback), not a skip.
         assert!(Interp::new(20, 20).run(b"/Nope sh").is_err());
+    }
+
+    #[test]
+    fn v_operator_matches_explicit_cubic() {
+        // ISO 32000-1: `v x2 y2 x3 y3` uses the current point as the first
+        // control point. With cur=(0,0), `v 5 5 10 5` == `c 0 0 5 5 10 5`.
+        let a = run("0 0 m 0 0 5 5 10 5 c h f", 20, 20);
+        let b = run("0 0 m 5 5 10 5 v h f", 20, 20);
+        for y in 0..20 {
+            for x in 0..20 {
+                assert_eq!(a.pixel(x, y), b.pixel(x, y), "pixel ({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn y_operator_matches_explicit_cubic() {
+        // ISO 32000-1: `y x1 y1 x3 y3` uses (x1,y1) as c1 and the endpoint
+        // as c2, so `y 5 5 10 0` == `c 5 5 10 0 10 0`.
+        let a = run("0 0 m 5 5 10 0 10 0 c h f", 20, 20);
+        let b = run("0 0 m 5 5 10 0 y h f", 20, 20);
+        for y in 0..20 {
+            for x in 0..20 {
+                assert_eq!(a.pixel(x, y), b.pixel(x, y), "pixel ({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn q_preserves_active_clip() {
+        // `q` must not drop the active clip: a fill between `q` and `Q` is
+        // still clipped (the old `clip_mask.take()` bug lost it).
+        let img = run("0 0 5 5 re W n q 0 0 20 20 re f Q", 20, 20);
+        assert_eq!(img.pixel(2, 2), [0, 0, 0]); // inside the clip -> painted
+        assert_eq!(img.pixel(7, 7), [255, 255, 255]); // outside -> not painted
+    }
+
+    #[test]
+    fn unsupported_operator_errors() {
+        // Text / XObject / transparency operators are a hard error (MuPDF
+        // fallback), never a silent blank page.
+        assert!(Interp::new(20, 20).run(b"BT ET").is_err());
+        assert!(Interp::new(20, 20).run(b"/X Do").is_err());
+        assert!(Interp::new(20, 20).run(b"gs").is_err());
+        // Garbage tokens are still tolerated (skip, keep painting).
+        assert!(Interp::new(20, 20).run(b"1 0 0 rg 0 0 5 5 re f @@").is_ok());
     }
 }
