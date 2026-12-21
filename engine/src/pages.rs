@@ -144,38 +144,92 @@ pub(crate) fn inherit<'a>(store: &Store<'a>, page: u32, key: &[u8]) -> Result<Op
     }
 }
 
-fn box_nums(store: &Store, page: u32, key: &[u8]) -> Result<Option<[f64; 4]>> {
-    match inherit(store, page, key)? {
-        None => Ok(None),
-        Some(v) => {
-            let a = v
-                .as_array()
-                .ok_or_else(|| Error("/MediaBox or /CropBox not an array".into()))?;
-            if a.len() != 4 {
-                return Err(Error("box array must have 4 numbers".into()));
+/// Inherited page attributes gathered in a single `/Parent` walk (ISO
+/// inheritance: the nearest ancestor that defines each attribute wins).
+/// One walk replaces the four per-attribute walks, and the per-walk
+/// `HashSet` cycle guards collapse into one. `uu_found`/`rotate_found`
+/// record key presence so a malformed value still stops the climb at the
+/// nearest definition, exactly like the old per-key `inherit`.
+#[derive(Default)]
+struct Inherited {
+    media_box: Option<[f64; 4]>,
+    crop_box: Option<[f64; 4]>,
+    user_unit: Option<f64>,
+    uu_found: bool,
+    rotate: Option<i64>,
+    rotate_found: bool,
+}
+
+fn parse_box(v: &Val) -> Result<[f64; 4]> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| Error("/MediaBox or /CropBox not an array".into()))?;
+    if a.len() != 4 {
+        return Err(Error("box array must have 4 numbers".into()));
+    }
+    let mut out = [0.0; 4];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = a[i]
+            .as_f64()
+            .ok_or_else(|| Error("box entry not a number".into()))?;
+    }
+    Ok(out)
+}
+
+fn collect_inherited(store: &Store, page: u32) -> Result<Inherited> {
+    let mut out = Inherited::default();
+    let mut cur = page;
+    let mut seen = HashSet::new();
+    seen.insert(page);
+    while let Some(v) = store.get(cur)? {
+        let Some(d) = v.as_dict() else { break };
+        if out.media_box.is_none() {
+            if let Some(x) = d.get(b"MediaBox") {
+                out.media_box = Some(parse_box(x)?);
             }
-            let mut out = [0.0; 4];
-            for (i, slot) in out.iter_mut().enumerate() {
-                *slot = a[i]
-                    .as_f64()
-                    .ok_or_else(|| Error("box entry not a number".into()))?;
+        }
+        if out.crop_box.is_none() {
+            if let Some(x) = d.get(b"CropBox") {
+                out.crop_box = Some(parse_box(x)?);
             }
-            Ok(Some(out))
+        }
+        if !out.uu_found {
+            if let Some(x) = d.get(b"UserUnit") {
+                out.uu_found = true;
+                out.user_unit = x.as_f64();
+            }
+        }
+        if !out.rotate_found {
+            if let Some(x) = d.get(b"Rotate") {
+                out.rotate_found = true;
+                out.rotate = x.as_i64();
+            }
+        }
+        if out.media_box.is_some() && out.crop_box.is_some() && out.uu_found && out.rotate_found {
+            break; // everything found; no need to keep climbing
+        }
+        match d.get(b"Parent").and_then(|v| v.as_ref().map(|(p, _)| p)) {
+            Some(p) if seen.insert(p) => cur = p,
+            _ => break,
         }
     }
+    Ok(out)
 }
 
 /// Page metrics: visible box (CropBox intersect MediaBox) scaled by
-/// `/UserUnit`, with `/Rotate` applied. All arithmetic in `f64`.
+/// `/UserUnit`, with `/Rotate` applied. All arithmetic in `f64`. Inherited
+/// attributes come from one `/Parent` walk (see `collect_inherited`).
 pub fn page_metrics(store: &Store, idx: u64) -> Result<PageMetrics> {
     let pn = page_obj(store, idx)?;
-    let mb =
-        box_nums(store, pn, b"MediaBox")?.ok_or_else(|| Error("no MediaBox reachable".into()))?;
+    let inh = collect_inherited(store, pn)?;
+    let mb = inh
+        .media_box
+        .ok_or_else(|| Error("no MediaBox reachable".into()))?;
     let mut x0 = mb[0].min(mb[2]);
     let mut y0 = mb[1].min(mb[3]);
     let mut x1 = mb[0].max(mb[2]);
     let mut y1 = mb[1].max(mb[3]);
-    if let Some(cb) = box_nums(store, pn, b"CropBox")? {
+    if let Some(cb) = inh.crop_box {
         x0 = x0.max(cb[0].min(cb[2]));
         y0 = y0.max(cb[1].min(cb[3]));
         x1 = x1.min(cb[0].max(cb[2]));
@@ -184,18 +238,11 @@ pub fn page_metrics(store: &Store, idx: u64) -> Result<PageMetrics> {
             return Err(Error("empty visible box".into()));
         }
     }
-    let uu = match inherit(store, pn, b"UserUnit")? {
-        Some(v) => v
-            .as_f64()
-            .filter(|u| u.is_finite() && *u > 0.0)
-            .unwrap_or(1.0),
-        None => 1.0,
-    };
-    let rotate = match inherit(store, pn, b"Rotate")? {
-        Some(v) => v.as_i64().unwrap_or(0),
-        None => 0,
-    };
-    let rotate = ((rotate % 360) + 360) % 360;
+    let uu = inh
+        .user_unit
+        .filter(|u| u.is_finite() && *u > 0.0)
+        .unwrap_or(1.0);
+    let rotate = ((inh.rotate.unwrap_or(0) % 360) + 360) % 360;
     let mut w = (x1 - x0).abs() * uu;
     let mut h = (y1 - y0).abs() * uu;
     if rotate == 90 || rotate == 270 {
