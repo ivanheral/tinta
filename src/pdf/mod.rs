@@ -25,12 +25,13 @@ const MAX_ENGINE_RENDER_PX: u64 = 64_000_000;
 /// (the `infinito` monster), and a crash cannot be caught for fallback.
 const ARENA_ENGINE_FIRST_PAGES: u64 = 10_000;
 
-/// Content operators the v1 interpreter does not paint (shadings, inline
-/// images, text, transparency groups, XObjects). A page using any of them
-/// renders better through MuPDF. Naive substring scan: false positives only
-/// push toward the safer MuPDF-first path.
+/// Content operators the v1 interpreter does not paint (inline images,
+/// text, transparency groups, XObjects). Shadings are painted by the engine
+/// when they are type 1 with a type-4 function; anything else errors and
+/// falls back. A page using a remaining gap renders better through MuPDF.
+/// Naive substring scan: false positives only push toward MuPDF-first.
 fn content_uses_engine_gaps(content: &[u8]) -> bool {
-    [b"sh".as_slice(), b"BT", b"BI", b"BDC", b"gs", b"Do"]
+    [b"BT".as_slice(), b"BI", b"BDC", b"gs", b"Do"]
         .iter()
         .any(|pat| content.windows(pat.len()).any(|w| w == *pat))
 }
@@ -295,7 +296,9 @@ impl PdfDoc {
         );
         let mut stream = head.into_bytes();
         stream.extend_from_slice(&content);
-        let img = tinta_engine::raster::interp::Interp::new(w_px, h_px).run(&stream)?;
+        let shadings = engine.page_shadings(index as u64)?;
+        let img = tinta_engine::raster::interp::Interp::with_shadings(w_px, h_px, &shadings)
+            .run(&stream)?;
         Ok((img.data, img.width, img.height))
     }
 

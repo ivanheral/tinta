@@ -3376,6 +3376,7 @@ dependencies = [
 name = "tinta-engine"
 version = "0.1.0"
 dependencies = [
+ "fearless_simd",
  "flate2",
  "memmap2",
 ]

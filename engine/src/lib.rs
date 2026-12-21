@@ -20,6 +20,7 @@ pub mod file;
 pub mod lex;
 pub mod pages;
 pub mod raster;
+pub mod shade;
 pub mod store;
 pub mod xref;
 
@@ -93,6 +94,14 @@ impl Doc {
         let store = self.store();
         let pn = pages::page_obj(&store, idx)?;
         content::page_contents(&store, pn)
+    }
+
+    /// The page's `/Resources/Shading` entries, resolved and compiled
+    /// (type-1/type-4 only; empty when the page declares none).
+    pub fn page_shadings(&self, idx: u64) -> Result<Vec<shade::Shading>> {
+        let store = self.store();
+        let obj = pages::page_obj(&store, idx)?;
+        shade::page_shadings(&store, obj)
     }
 }
 

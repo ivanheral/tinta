@@ -5,11 +5,12 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Lazy, iterative PDF parser and page index (pure Rust, no MuPDF)"
 repository = "https://github.com/ivanheral/tinta"
-rust-version = "1.85"
+rust-version = "1.89"
 
 [dependencies]
 memmap2 = "0.9"
 flate2 = "1"
+fearless_simd = "1.3"
 
 [dev-dependencies]
 flate2 = "1"

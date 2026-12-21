@@ -8,6 +8,7 @@
 //! this sweep; the dash duty-cycle, incremental clip and culling subsystems
 //! of Phase 2 build on the same structures.
 
+pub mod func;
 pub mod interp;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

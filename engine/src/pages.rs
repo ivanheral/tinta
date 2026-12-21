@@ -123,7 +123,7 @@ pub fn page_obj(store: &Store, idx: u64) -> Result<u32> {
 }
 
 /// Walk `/Parent` chain (iteratively, cycle-guarded) looking for `key`.
-fn inherit<'a>(store: &Store<'a>, page: u32, key: &[u8]) -> Result<Option<Val<'a>>> {
+pub(crate) fn inherit<'a>(store: &Store<'a>, page: u32, key: &[u8]) -> Result<Option<Val<'a>>> {
     let mut cur = page;
     let mut seen: HashSet<u32> = HashSet::new();
     loop {

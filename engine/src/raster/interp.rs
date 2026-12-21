@@ -11,8 +11,10 @@
 //! (PDF viewers must degrade, not crash).
 
 use super::{render_region, row_bands, FillRule, Point, SubPath};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::lex::{Parser, Val};
+use crate::shade::Shading;
+use fearless_simd::{f64x4, SimdBase};
 
 /// 2x3 CTM stored row-major: `[a, b, c, d, e, f]`.
 /// Point map: `x' = a*x + c*y + e`, `y' = b*x + d*y + f`.
@@ -170,6 +172,11 @@ pub struct Interp {
     /// Last cubic's control points (for `v`/`y` reflection).
     last_c1: Option<Point>,
     last_c2: Option<Point>,
+    /// The page's resolved shadings (owned; `sh` looks them up by name).
+    shadings: Vec<Shading>,
+    /// First hard failure (unsupported shading): `run` propagates it so the
+    /// caller can fall back to MuPDF. Tolerant skips never set this.
+    err: Option<Error>,
 }
 
 impl Interp {
@@ -186,6 +193,16 @@ impl Interp {
             subs: Vec::new(),
             last_c1: None,
             last_c2: None,
+            shadings: Vec::new(),
+            err: None,
+        }
+    }
+
+    /// Like `new`, with the page's shadings available to `sh`.
+    pub fn with_shadings(width: u32, height: u32, shadings: &[Shading]) -> Self {
+        Self {
+            shadings: shadings.to_vec(),
+            ..Self::new(width, height)
         }
     }
 
@@ -203,6 +220,9 @@ impl Interp {
                 }
                 other => args.push(other),
             }
+        }
+        if let Some(e) = self.err.take() {
+            return Err(e);
         }
         Ok(out)
     }
@@ -431,8 +451,245 @@ impl Interp {
             }
             // Text operators (BT/ET/Tf/...) are skipped in v1; glyph LOD and
             // text rasterization land in a later Phase 2 increment.
+            b"sh" => self.op_sh(args, out),
             _ => {}
         }
+    }
+
+    /// `sh`: paint a type-1 (function-based) shading. Rows run in parallel
+    /// (each pixel's function evaluation is independent); the clip mask ANDs
+    /// like every other paint. Unsupported shadings set `err` (MuPDF fallback).
+    fn op_sh(&mut self, args: &[Val], out: &mut Rgb) {
+        let Some(Val::Name(name)) = args.first() else {
+            self.err = Some(Error("sh: missing shading name".into()));
+            return;
+        };
+        let name: &[u8] = name;
+        let Some(sh) = self.shadings.iter().find(|s| s.name.as_slice() == name) else {
+            self.err = Some(Error(format!(
+                "sh: unknown shading {}",
+                String::from_utf8_lossy(name)
+            )));
+            return;
+        };
+        if sh.stype != 1 {
+            self.err = Some(Error(format!("sh: shading type {} unsupported", sh.stype)));
+            return;
+        }
+        let Some(func) = sh.func.as_ref() else {
+            self.err = Some(Error("sh: shading without function".into()));
+            return;
+        };
+        // Shading space -> user (Matrix) -> device (CTM): Matrix × CTM order
+        // via `then` (its argument lands on the left).
+        let m = Ctm(sh.matrix).then(self.gs.ctm);
+        let Some(inv) = invert_ctm(m) else {
+            return; // singular: nothing paintable
+        };
+        let [ia, ib, ic, id, ie, iff] = inv.0;
+        // Device region: /BBox mapped (else the page), intersected with clip.
+        let (mut rx0, mut ry0, mut rx1, mut ry1) = match sh.bbox {
+            Some([x0, y0, x1, y1]) => {
+                let p0 = m.apply(x0, y0);
+                let p1 = m.apply(x1, y1);
+                (
+                    p0.x.min(p1.x).floor().max(0.0),
+                    p0.y.min(p1.y).floor().max(0.0),
+                    p0.x.max(p1.x).ceil().min(self.width as f64),
+                    p0.y.max(p1.y).ceil().min(self.height as f64),
+                )
+            }
+            None => (0.0, 0.0, self.width as f64, self.height as f64),
+        };
+        if let Some((a, b, c, d)) = self.clip_bbox {
+            rx0 = rx0.max(a);
+            ry0 = ry0.max(b);
+            rx1 = rx1.min(c);
+            ry1 = ry1.min(d);
+        }
+        if rx1 <= rx0 || ry1 <= ry0 {
+            return;
+        }
+        let x0 = rx0 as usize;
+        let y0 = ry0 as usize;
+        let x1 = (rx1 as usize).min(self.width as usize);
+        let y1 = (ry1 as usize).min(self.height as usize);
+        let w = self.width as usize;
+        let sw = 3 * w;
+        let comps = sh.comps;
+        let domain = sh.domain.clone();
+        let extend = sh.extend;
+        let mask = self.clip_mask.as_ref();
+        row_bands(
+            &mut out.data,
+            y0,
+            y1,
+            sw,
+            &(|row0, band| {
+                let rows = band.len() / sw;
+                if func.simd_safe() {
+                    // SIMD lockstep: four pixels through the static plan at
+                    // once (lane-wise IEEE-identical to the scalar path).
+                    let level = fearless_simd::Level::new();
+                    fearless_simd::dispatch!(level, simd => {
+                        let mut st = std::array::from_fn(|_| f64x4::splat(simd, 0.0));
+                        for r in 0..rows {
+                            let y = (row0 + r) as f64;
+                            let b_rgb = r * sw;
+                            let mut x = x0;
+                            while x + 4 <= x1 {
+                                let mut xs = [0.0f64; 4];
+                                let mut ys = [0.0f64; 4];
+                                let mut ok = [false; 4];
+                                for k in 0..4 {
+                                    let cx = (x + k) as f64 + 0.5;
+                                    let cy = y + 0.5;
+                                    let sx = ia * cx + ic * cy + ie;
+                                    let sy = ib * cx + id * cy + iff;
+                                    if let Some((a, b)) = domain_fit(sx, sy, &domain, extend) {
+                                        xs[k] = a;
+                                        ys[k] = b;
+                                        ok[k] = true;
+                                    }
+                                }
+                                let vx = f64x4::from_slice(simd, &xs);
+                                let vy = f64x4::from_slice(simd, &ys);
+                                if let Ok(outv) =
+                                    func.eval_simd(&vx, &vy, &mut st, comps)
+                                {
+                                    let c0 = outv[0].to_array();
+                                    let c1 = outv[1].to_array();
+                                    let c2 = outv[2].to_array();
+                                    let c3 = outv[3].to_array();
+                                    for k in 0..4 {
+                                        if !ok[k] {
+                                            continue;
+                                        }
+                                        let xx = x + k;
+                                        let c = match mask {
+                                            Some(m) => m[(row0 + r) * w + xx],
+                                            None => 255,
+                                        };
+                                        if c == 0 {
+                                            continue;
+                                        }
+                                        let rgb = Color {
+                                            cs: match comps {
+                                                1 => 0,
+                                                3 => 1,
+                                                _ => 2,
+                                            },
+                                            v: [c0[k], c1[k], c2[k], c3[k]],
+                                        }
+                                        .rgb();
+                                        let iv = (255 - c) as u32;
+                                        let ci = c as u32;
+                                        for ch in 0..3 {
+                                            let dst = band[b_rgb + xx * 3 + ch] as u32;
+                                            band[b_rgb + xx * 3 + ch] =
+                                                ((dst * iv + rgb[ch] as u32 * ci + 127) / 255)
+                                                    as u8;
+                                        }
+                                    }
+                                }
+                                x += 4;
+                            }
+                            // Remainder: scalar.
+                            let mut st_s = Vec::with_capacity(64);
+                            let mut obuf = Vec::with_capacity(comps);
+                            for xx in x..x1 {
+                                let cx = xx as f64 + 0.5;
+                                let cy = y + 0.5;
+                                let sx = ia * cx + ic * cy + ie;
+                                let sy = ib * cx + id * cy + iff;
+                                let Some((sx, sy)) = domain_fit(sx, sy, &domain, extend) else {
+                                    continue;
+                                };
+                                if func.eval_buf(&[sx, sy], comps, &mut st_s, &mut obuf).is_err() {
+                                    continue;
+                                }
+                                let rgb = Color {
+                                    cs: match comps {
+                                        1 => 0,
+                                        3 => 1,
+                                        _ => 2,
+                                    },
+                                    v: [
+                                        *obuf.first().unwrap_or(&0.0),
+                                        *obuf.get(1).unwrap_or(&0.0),
+                                        *obuf.get(2).unwrap_or(&0.0),
+                                        *obuf.get(3).unwrap_or(&0.0),
+                                    ],
+                                }
+                                .rgb();
+                                let c = match mask {
+                                    Some(m) => m[(row0 + r) * w + xx],
+                                    None => 255,
+                                };
+                                if c == 0 {
+                                    continue;
+                                }
+                                let iv = (255 - c) as u32;
+                                let ci = c as u32;
+                                for ch in 0..3 {
+                                    let dst = band[b_rgb + xx * 3 + ch] as u32;
+                                    band[b_rgb + xx * 3 + ch] =
+                                        ((dst * iv + rgb[ch] as u32 * ci + 127) / 255) as u8;
+                                }
+                            }
+                        }
+                    });
+                    return;
+                }
+                // Per-thread scratch: one allocation per band, none per pixel.
+                let mut st = Vec::with_capacity(64);
+                let mut obuf = Vec::with_capacity(comps);
+                for r in 0..rows {
+                    let y = (row0 + r) as f64;
+                    let b_rgb = r * sw;
+                    for x in x0..x1 {
+                        let cx = x as f64 + 0.5;
+                        let cy = y + 0.5;
+                        let sx = ia * cx + ic * cy + ie;
+                        let sy = ib * cx + id * cy + iff;
+                        let Some((sx, sy)) = domain_fit(sx, sy, &domain, extend) else {
+                            continue; // outside domain, extend off
+                        };
+                        if func.eval_buf(&[sx, sy], comps, &mut st, &mut obuf).is_err() {
+                            continue;
+                        }
+                        let rgb = Color {
+                            cs: match comps {
+                                1 => 0,
+                                3 => 1,
+                                _ => 2,
+                            },
+                            v: [
+                                *obuf.first().unwrap_or(&0.0),
+                                *obuf.get(1).unwrap_or(&0.0),
+                                *obuf.get(2).unwrap_or(&0.0),
+                                *obuf.get(3).unwrap_or(&0.0),
+                            ],
+                        }
+                        .rgb();
+                        let c = match mask {
+                            Some(m) => m[(row0 + r) * w + x],
+                            None => 255,
+                        };
+                        if c == 0 {
+                            continue;
+                        }
+                        let iv = (255 - c) as u32;
+                        let ci = c as u32;
+                        for ch in 0..3 {
+                            let dst = band[b_rgb + x * 3 + ch] as u32;
+                            band[b_rgb + x * 3 + ch] =
+                                ((dst * iv + rgb[ch] as u32 * ci + 127) / 255) as u8;
+                        }
+                    }
+                }
+            }),
+        );
     }
 
     fn nums2(&self, args: &[Val], n: usize) -> Option<[f64; 4]> {
@@ -487,9 +744,39 @@ impl Interp {
 
     fn transform_subs(&self, subs: &[SubPath]) -> Vec<SubPath> {
         let ctm = self.gs.ctm;
-        subs.iter()
-            .map(|s| SubPath::new(s.pts.iter().map(|p| ctm.apply(p.x, p.y)).collect()))
-            .collect()
+        // Point transforms are independent: chunk across threads when the
+        // path set is big enough to pay for spawning (cebolla/guiones/ovillo).
+        let n = subs.len();
+        let threads = if n >= 256 {
+            std::thread::available_parallelism()
+                .map(|p| p.get())
+                .unwrap_or(1)
+                .min(16)
+                .min(n / 64 + 1)
+        } else {
+            1
+        };
+        if threads <= 1 {
+            return subs
+                .iter()
+                .map(|s| SubPath::new(s.pts.iter().map(|p| ctm.apply(p.x, p.y)).collect()))
+                .collect();
+        }
+        let mut parts: Vec<Vec<SubPath>> = (0..threads).map(|_| Vec::new()).collect();
+        std::thread::scope(|s| {
+            for (t, part) in parts.iter_mut().enumerate() {
+                s.spawn(move || {
+                    let lo = n * t / threads;
+                    let hi = n * (t + 1) / threads;
+                    for sub in &subs[lo..hi] {
+                        part.push(SubPath::new(
+                            sub.pts.iter().map(|p| ctm.apply(p.x, p.y)).collect(),
+                        ));
+                    }
+                });
+            }
+        });
+        parts.into_iter().flatten().collect()
     }
 
     fn device_subs(&self) -> Vec<SubPath> {
@@ -739,46 +1026,80 @@ impl Interp {
     }
 
     /// v1 stroke: per-segment quads (butt caps, solid). Subsystem H replaces
-    /// this with the duty-cycle dash engine + proper joins/caps.
+    /// this with the duty-cycle dash engine + proper joins/caps. Segment
+    /// quads are independent: chunked across threads for big paths.
     fn stroke_polys(&self, device: &[SubPath]) -> Vec<SubPath> {
         let lw = (self.gs.line_width * self.gs.ctm.scale()) / 2.0;
-        let mut polys = Vec::new();
-        for sub in device {
-            for w in sub.pts.windows(2) {
-                let (a, b) = (w[0], w[1]);
-                let dx = b.x - a.x;
-                let dy = b.y - a.y;
-                let len = (dx * dx + dy * dy).sqrt();
-                if len < f64::MIN_POSITIVE {
-                    continue;
-                }
-                let nx = -dy / len * lw;
-                let ny = dx / len * lw;
-                polys.push(SubPath::new(vec![
-                    Point {
-                        x: a.x + nx,
-                        y: a.y + ny,
-                    },
-                    Point {
-                        x: b.x + nx,
-                        y: b.y + ny,
-                    },
-                    Point {
-                        x: b.x - nx,
-                        y: b.y - ny,
-                    },
-                    Point {
-                        x: a.x - nx,
-                        y: a.y - ny,
-                    },
-                    Point {
-                        x: a.x + nx,
-                        y: a.y + ny,
-                    },
-                ]));
+        let n = device.len();
+        let threads = if n >= 64 {
+            std::thread::available_parallelism()
+                .map(|p| p.get())
+                .unwrap_or(1)
+                .min(16)
+                .min(n / 16 + 1)
+        } else {
+            1
+        };
+        let quads = |a: Point, b: Point| {
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len < f64::MIN_POSITIVE {
+                return None;
             }
+            let nx = -dy / len * lw;
+            let ny = dx / len * lw;
+            Some(SubPath::new(vec![
+                Point {
+                    x: a.x + nx,
+                    y: a.y + ny,
+                },
+                Point {
+                    x: b.x + nx,
+                    y: b.y + ny,
+                },
+                Point {
+                    x: b.x - nx,
+                    y: b.y - ny,
+                },
+                Point {
+                    x: a.x - nx,
+                    y: a.y - ny,
+                },
+                Point {
+                    x: a.x + nx,
+                    y: a.y + ny,
+                },
+            ]))
+        };
+        if threads <= 1 {
+            let mut polys = Vec::new();
+            for sub in device {
+                for w in sub.pts.windows(2) {
+                    if let Some(q) = quads(w[0], w[1]) {
+                        polys.push(q);
+                    }
+                }
+            }
+            return polys;
         }
-        polys
+        let mut parts: Vec<Vec<SubPath>> = (0..threads).map(|_| Vec::new()).collect();
+        std::thread::scope(|s| {
+            for (t, part) in parts.iter_mut().enumerate() {
+                s.spawn(move || {
+                    let lo = n * t / threads;
+                    let hi = n * (t + 1) / threads;
+                    for sub in &device[lo..hi] {
+                        for w in sub.pts.windows(2) {
+                            if let Some(q) = quads(w[0], w[1]) {
+                                part.push(q);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        parts.into_iter().flatten().collect()
     }
 
     fn composite(&self, out: &mut Rgb, cov: &[u8], rgb: [u8; 3]) {
@@ -822,6 +1143,49 @@ impl Interp {
             }),
         );
     }
+}
+
+/// Inverse of a 2x3 CTM (None when singular).
+fn invert_ctm(m: Ctm) -> Option<Ctm> {
+    let [a, b, c, d, e, f] = m.0;
+    let det = a * d - b * c;
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return None;
+    }
+    Some(Ctm([
+        d / det,
+        -b / det,
+        -c / det,
+        a / det,
+        (c * f - d * e) / det,
+        (b * e - a * f) / det,
+    ]))
+}
+
+/// Domain check for shading inputs: outside the domain → skip (extend off)
+/// or reflect back in (extend on).
+fn domain_fit(sx: f64, sy: f64, domain: &[f64], extend: [bool; 2]) -> Option<(f64, f64)> {
+    if domain.len() < 4 {
+        return Some((sx, sy));
+    }
+    let fit = |v: f64, lo: f64, hi: f64, ext: bool| -> Option<f64> {
+        if v >= lo && v <= hi {
+            return Some(v);
+        }
+        if !ext {
+            return None;
+        }
+        let span = hi - lo;
+        if span <= 0.0 {
+            return Some(lo);
+        }
+        let t = if v < lo { 2.0 * lo - v } else { 2.0 * hi - v };
+        Some(t.clamp(lo, hi))
+    };
+    Some((
+        fit(sx, domain[0], domain[1], extend[0])?,
+        fit(sy, domain[2], domain[3], extend[1])?,
+    ))
 }
 
 fn flat_enough(a: Point, b: Point, c: Point, d: Point, tol: f64) -> bool {
@@ -1057,5 +1421,44 @@ mod tests {
         // increment) — the pixel under the line is fully red.
         let img = run("1 0 0 RG [2 2] 0 d 1 w 0 5.5 m 20 5.5 l S", 20, 10);
         assert_eq!(img.pixel(10, 5), [255, 0, 0]);
+    }
+
+    fn sh_test_shading(prog: &str, domain: &[f64], extend: [bool; 2]) -> crate::shade::Shading {
+        crate::shade::Shading {
+            name: b"Sh".to_vec(),
+            stype: 1,
+            comps: 3,
+            domain: domain.to_vec(),
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            bbox: None,
+            extend,
+            func: Some(crate::raster::func::Func4::new(prog.as_bytes(), domain).expect("compile")),
+        }
+    }
+
+    #[test]
+    fn sh_paints_type1_shading() {
+        // Constant green over the domain; outside stays white (extend off).
+        let sh = sh_test_shading("pop pop 0 1 0", &[0.0, 10.0, 0.0, 10.0], [false, false]);
+        let img = Interp::with_shadings(20, 20, &[sh])
+            .run(b"/Sh sh")
+            .expect("run");
+        assert_eq!(img.pixel(5, 5), [0, 255, 0]);
+        assert_eq!(img.pixel(15, 5), [255, 255, 255]);
+    }
+
+    #[test]
+    fn sh_extend_reflects() {
+        let sh = sh_test_shading("pop pop 0 1 0", &[0.0, 10.0, 0.0, 10.0], [true, true]);
+        let img = Interp::with_shadings(20, 20, &[sh])
+            .run(b"/Sh sh")
+            .expect("run");
+        assert_eq!(img.pixel(15, 5), [0, 255, 0]); // reflected back inside
+    }
+
+    #[test]
+    fn sh_unknown_name_errors() {
+        // Unknown shadings are a hard error (MuPDF fallback), not a skip.
+        assert!(Interp::new(20, 20).run(b"/Nope sh").is_err());
     }
 }
