@@ -13,7 +13,7 @@
 use super::{render_region, row_bands, FillRule, Point, SubPath};
 use crate::error::{Error, Result};
 use crate::lex::{Parser, Val};
-use crate::shade::Shading;
+use crate::shade::{ShadeFunc, Shading};
 use crate::xobject::XObject;
 use fearless_simd::{f64x4, SimdBase};
 use std::sync::Arc;
@@ -643,12 +643,22 @@ impl Interp {
             )));
             return;
         };
-        if sh.stype != 1 {
-            self.err = Some(Error(format!("sh: shading type {} unsupported", sh.stype)));
-            return;
+        match sh.stype {
+            1 => {}
+            2 => {
+                // Own the shading: `op_sh_axial` takes `&mut self`, while `sh`
+                // borrows `self.shadings`. Axial shadings carry a small
+                // `Func2`, so the clone is cheap.
+                let sh = sh.clone();
+                return self.op_sh_axial(&sh, out);
+            }
+            other => {
+                self.err = Some(Error(format!("sh: shading type {other} unsupported")));
+                return;
+            }
         }
-        let Some(func) = sh.func.as_ref() else {
-            self.err = Some(Error("sh: shading without function".into()));
+        let Some(ShadeFunc::Ps(func)) = sh.func.as_ref() else {
+            self.err = Some(Error("sh: shading without a type-4 function".into()));
             return;
         };
         // Shading space -> user (Matrix) -> device (CTM): Matrix × CTM order
@@ -858,6 +868,125 @@ impl Interp {
                         }
                         let iv = (255 - c) as u32;
                         let ci = c as u32;
+                        for ch in 0..3 {
+                            let dst = band[b_rgb + x * 3 + ch] as u32;
+                            band[b_rgb + x * 3 + ch] =
+                                ((dst * iv + rgb[ch] as u32 * ci + 127) / 255) as u8;
+                        }
+                    }
+                }
+            }),
+        );
+    }
+
+    /// `sh` type 2 (axial gradient): project each pixel onto the axis
+    /// `/Coords [x0 y0 x1 y1]`, evaluate the exponential function at the
+    /// projection parameter, and composite under the clip. Same device-region
+    /// / clip machinery as type 1, but the color is a cheap closed form.
+    fn op_sh_axial(&mut self, sh: &Shading, out: &mut Rgb) {
+        let Some(ShadeFunc::Exponential(f2)) = sh.func.as_ref() else {
+            self.err = Some(Error("sh: axial shading needs a type-2 function".into()));
+            return;
+        };
+        if sh.coords.len() != 4 {
+            self.err = Some(Error("sh: axial shading /Coords malformed".into()));
+            return;
+        }
+        let [ax0, ay0, ax1, ay1] = [sh.coords[0], sh.coords[1], sh.coords[2], sh.coords[3]];
+        let dx = ax1 - ax0;
+        let dy = ay1 - ay0;
+        let denom = dx * dx + dy * dy;
+        // Shading space -> user (Matrix) -> device (CTM), as type 1.
+        let m = Ctm(sh.matrix).then(self.gs.ctm);
+        let Some(inv) = invert_ctm(m) else {
+            return; // singular: nothing paintable
+        };
+        let [ia, ib, ic, id, ie, iff] = inv.0;
+        // Device region: /BBox mapped (else the page), intersected with clip.
+        let (mut rx0, mut ry0, mut rx1, mut ry1) = match sh.bbox {
+            Some([bx0, by0, bx1, by1]) => {
+                let p0 = m.apply(bx0, by0);
+                let p1 = m.apply(bx1, by1);
+                (
+                    p0.x.min(p1.x).floor().max(0.0),
+                    p0.y.min(p1.y).floor().max(0.0),
+                    p0.x.max(p1.x).ceil().min(self.width as f64),
+                    p0.y.max(p1.y).ceil().min(self.height as f64),
+                )
+            }
+            None => (0.0, 0.0, self.width as f64, self.height as f64),
+        };
+        if let Some((a, b, c, d)) = self.clip_bbox {
+            rx0 = rx0.max(a);
+            ry0 = ry0.max(b);
+            rx1 = rx1.min(c);
+            ry1 = ry1.min(d);
+        }
+        if rx1 <= rx0 || ry1 <= ry0 {
+            return;
+        }
+        let px0 = rx0 as usize;
+        let py0 = ry0 as usize;
+        let px1 = (rx1 as usize).min(self.width as usize);
+        let py1 = (ry1 as usize).min(self.height as usize);
+        let w = self.width as usize;
+        let sw = 3 * w;
+        let comps = sh.comps;
+        let extend = sh.extend;
+        let mask = self.clip_mask.as_ref();
+        row_bands(
+            &mut out.data,
+            py0,
+            py1,
+            sw,
+            &(|row0, band| {
+                let rows = band.len() / sw;
+                for r in 0..rows {
+                    let y = (row0 + r) as f64;
+                    let b_rgb = r * sw;
+                    for x in px0..px1 {
+                        let cx = x as f64 + 0.5;
+                        let cy = y + 0.5;
+                        // Device -> shading space.
+                        let sx = ia * cx + ic * cy + ie;
+                        let sy = ib * cx + id * cy + iff;
+                        // Project onto the axis -> parameter t (0 at the start,
+                        // 1 at the end). A degenerate axis paints t = 0.
+                        let mut t = if denom > 0.0 {
+                            ((sx - ax0) * dx + (sy - ay0) * dy) / denom
+                        } else {
+                            0.0
+                        };
+                        // Extend clamps to the endpoints; otherwise skip.
+                        if t < 0.0 {
+                            if !extend[0] {
+                                continue;
+                            }
+                            t = 0.0;
+                        } else if t > 1.0 {
+                            if !extend[1] {
+                                continue;
+                            }
+                            t = 1.0;
+                        }
+                        let rgb = Color {
+                            cs: match comps {
+                                1 => 0,
+                                3 => 1,
+                                _ => 2,
+                            },
+                            v: f2.eval(t, comps),
+                        }
+                        .rgb();
+                        let cov = match mask {
+                            Some(mm) => mm[(row0 + r) * w + x],
+                            None => 255,
+                        };
+                        if cov == 0 {
+                            continue;
+                        }
+                        let iv = (255 - cov) as u32;
+                        let ci = cov as u32;
                         for ch in 0..3 {
                             let dst = band[b_rgb + x * 3 + ch] as u32;
                             band[b_rgb + x * 3 + ch] =
@@ -1607,10 +1736,33 @@ mod tests {
             stype: 1,
             comps: 3,
             domain: domain.to_vec(),
+            coords: Vec::new(),
             matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             bbox: None,
             extend,
-            func: Some(crate::raster::func::Func4::new(prog.as_bytes(), domain).expect("compile")),
+            func: Some(crate::shade::ShadeFunc::Ps(
+                crate::raster::func::Func4::new(prog.as_bytes(), domain).expect("compile"),
+            )),
+        }
+    }
+
+    /// Type 2 (axial) test shading: a linear red->`c1` gradient along the
+    /// given axis (`/Coords`), exponential function with N = 1.
+    fn sh_test_axial(c1: [f64; 3], coords: [f64; 4], extend: [bool; 2]) -> crate::shade::Shading {
+        crate::shade::Shading {
+            name: b"Sh".to_vec(),
+            stype: 2,
+            comps: 3,
+            domain: Vec::new(),
+            coords: coords.to_vec(),
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            bbox: None,
+            extend,
+            func: Some(crate::shade::ShadeFunc::Exponential(crate::shade::Func2 {
+                c0: vec![1.0, 0.0, 0.0],
+                c1: c1.to_vec(),
+                n: 1.0,
+            })),
         }
     }
 
@@ -1642,6 +1794,31 @@ mod tests {
     fn sh_unknown_name_errors() {
         // Unknown shadings are a hard error (MuPDF fallback), not a skip.
         assert!(Interp::new(20, 20).run(b"/Nope sh").is_err());
+    }
+
+    #[test]
+    fn sh_axial_gradient_linear() {
+        // Linear red->blue along x from (0,0) to (10,0); no extend, so t>1
+        // stays white. t = sx/10: pixel x=2 -> t=0.25, x=7 -> t=0.75.
+        let sh = sh_test_axial([0.0, 0.0, 1.0], [0.0, 0.0, 10.0, 0.0], [false, false]);
+        let img = Interp::with_shadings(20, 20, &[sh])
+            .run(b"/Sh sh")
+            .expect("run");
+        assert_eq!(img.pixel(2, 5), [191, 0, 64]); // t = 0.25
+        assert_eq!(img.pixel(7, 5), [64, 0, 191]); // t = 0.75
+        assert_eq!(img.pixel(15, 5), [255, 255, 255]); // t > 1, no extend
+    }
+
+    #[test]
+    fn sh_axial_gradient_extend() {
+        // With /Extend [true true], t>1 clamps to C1 (blue) instead of
+        // staying white; in-range pixels are unchanged.
+        let sh = sh_test_axial([0.0, 0.0, 1.0], [0.0, 0.0, 10.0, 0.0], [true, true]);
+        let img = Interp::with_shadings(20, 20, &[sh])
+            .run(b"/Sh sh")
+            .expect("run");
+        assert_eq!(img.pixel(15, 5), [0, 0, 255]); // t > 1 -> clamped to blue
+        assert_eq!(img.pixel(2, 5), [191, 0, 64]); // t = 0.25 (unchanged)
     }
 
     #[test]

@@ -17,25 +17,64 @@ use crate::store::Store;
 /// programs reach a few MB; 64 MB keeps zip-bomb style payloads out).
 const FUNC_BUDGET: usize = 64 * 1024 * 1024;
 
+/// Type 2 exponential interpolation function: `f_i(x) = C0_i + (C1_i - C0_i)
+/// * x^N`. The dominant gradient function (linear when `N == 1`). The input
+/// `x` is the shading parameter already normalized to `[0, 1]` (axial
+/// projection / radial t); the output is clamped to `[0, 1]`.
+#[derive(Clone, Debug)]
+pub struct Func2 {
+    pub c0: Vec<f64>,
+    pub c1: Vec<f64>,
+    pub n: f64,
+}
+
+impl Func2 {
+    /// Evaluate at parameter `t` in `[0, 1]`; the first `comps` entries of
+    /// the returned `[f64; 4]` are the color components in `[0, 1]`.
+    pub fn eval(&self, t: f64, comps: usize) -> [f64; 4] {
+        let mut out = [0.0; 4];
+        let x = t.clamp(0.0, 1.0);
+        let xp = if self.n == 1.0 { x } else { x.powf(self.n) };
+        for (i, slot) in out.iter_mut().enumerate().take(comps.min(4)) {
+            let c0 = *self.c0.get(i).unwrap_or(&0.0);
+            let c1 = *self.c1.get(i).unwrap_or(&0.0);
+            *slot = (c0 + (c1 - c0) * xp).clamp(0.0, 1.0);
+        }
+        out
+    }
+}
+
+/// A shading's color function: type 2 exponential (gradients) or type 4
+/// PostScript (function-based shadings). Type 3 (sampled) falls back.
+#[derive(Clone, Debug)]
+pub enum ShadeFunc {
+    Exponential(Func2),
+    Ps(Func4),
+}
+
 /// One resolved `/Shading` entry.
 #[derive(Clone, Debug)]
 pub struct Shading {
     pub name: Vec<u8>,
-    /// `/ShadingType`; anything but 1 is rejected at render time.
+    /// `/ShadingType`: 1 (function-based), 2 (axial), 3 (radial). Anything
+    /// else is rejected at render time (MuPDF fallback).
     pub stype: i64,
     /// Color components implied by `/ColorSpace` (DeviceGray 1, DeviceRGB
     /// 3, DeviceCMYK 4).
     pub comps: usize,
-    /// `/Domain` (pairs), for input clamping.
+    /// `/Domain` (type 1, pairs), for input clamping.
     pub domain: Vec<f64>,
+    /// `/Coords` (type 2: 4 numbers — axis endpoints; type 3: 6 numbers —
+    /// inner/outer circle centers+radii). Empty for type 1.
+    pub coords: Vec<f64>,
     /// `/Matrix` (default identity).
     pub matrix: [f64; 6],
     /// `/BBox` in shading space, if present.
     pub bbox: Option<[f64; 4]>,
     /// `/Extend [bool bool]` (default `[false, false]`).
     pub extend: [bool; 2],
-    /// Compiled type-4 function body.
-    pub func: Option<Func4>,
+    /// The color function (type 2 exponential or type 4 PostScript).
+    pub func: Option<ShadeFunc>,
 }
 
 fn dict_num_array(d: &Dict, key: &[u8], n: usize) -> Result<Vec<f64>> {
@@ -58,31 +97,62 @@ fn dict_num_array(d: &Dict, key: &[u8], n: usize) -> Result<Vec<f64>> {
     Ok(out)
 }
 
-fn resolve_function(store: &Store, v: &Val) -> Result<Option<Func4>> {
-    // The function is a reference to a stream object (type 4).
+/// Numeric array of any length (for `/C0`, `/C1`, whose size is the function
+/// output count, not fixed).
+fn num_array_any(d: &Dict, key: &[u8]) -> Result<Vec<f64>> {
+    let Some(val) = d.get(key) else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = val.as_array() else {
+        return Err(Error(format!("{key:?} is not an array")));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for it in items {
+        out.push(
+            it.as_f64()
+                .ok_or_else(|| Error(format!("{key:?} entry not a number")))?,
+        );
+    }
+    Ok(out)
+}
+
+fn resolve_function(store: &Store, v: &Val) -> Result<Option<ShadeFunc>> {
+    // The function is a reference to a stream object.
     let obj = match v.as_ref() {
         Some((num, _)) => store
             .get(num)?
             .ok_or_else(|| Error("function object not in xref".to_string()))?,
         None => v.clone(),
     };
-    let (ftype, domain, data) = match &obj {
-        Val::Stream { dict, data, .. } => {
-            let ftype = dict.get_int(b"FunctionType").unwrap_or(4);
-            let domain = dict_num_array(dict, b"Domain", 4)?;
-            (ftype, domain, data.to_vec())
-        }
-        _ => return Err(Error("function is not a stream".into())),
+    let Val::Stream { dict, data, .. } = &obj else {
+        return Err(Error("function is not a stream".into()));
     };
+    let ftype = dict.get_int(b"FunctionType").unwrap_or(4);
+    if ftype == 2 {
+        // Exponential interpolation: C0 / C1 / N live in the dict (no stream
+        // body). Gradient input is the normalized [0, 1] parameter.
+        let c0 = num_array_any(dict, b"C0")?;
+        let c1 = num_array_any(dict, b"C1")?;
+        let n = dict
+            .get(b"N")
+            .and_then(Val::as_f64)
+            .ok_or_else(|| Error("function /N missing".to_string()))?;
+        if c0.is_empty() || c0.len() != c1.len() {
+            return Err(Error("function /C0 /C1 malformed".into()));
+        }
+        return Ok(Some(ShadeFunc::Exponential(Func2 { c0, c1, n })));
+    }
     if ftype != 4 {
         return Err(Error(format!("function type {ftype} unsupported")));
     }
+    // Type 4 PostScript: decompress the body and compile.
+    let domain = dict_num_array(dict, b"Domain", 4)?;
     if data.is_empty() {
         return Err(Error("function stream empty".into()));
     }
     // Filters: FlateDecode (and the `Fl` alias) only.
-    let mut data = data;
-    if let Some(f) = obj.as_stream().and_then(|(d, _, _, _)| d.get(b"Filter")) {
+    let mut data = data.to_vec();
+    if let Some(f) = dict.get(b"Filter") {
         let filters: Vec<Vec<u8>> = match f {
             Val::Name(n) => vec![n.as_ref().to_vec()],
             Val::Array(items) => {
@@ -108,7 +178,7 @@ fn resolve_function(store: &Store, v: &Val) -> Result<Option<Func4>> {
             }
         }
     }
-    Ok(Some(Func4::new(&data, &domain)?))
+    Ok(Some(ShadeFunc::Ps(Func4::new(&data, &domain)?)))
 }
 
 fn shading_from_dict(store: &Store, name: Vec<u8>, v: &Val) -> Result<Shading> {
@@ -134,6 +204,15 @@ fn shading_from_dict(store: &Store, name: Vec<u8>, v: &Val) -> Result<Shading> {
         }
     };
     let domain = dict_num_array(d, b"Domain", 4)?;
+    // /Coords: type 2 (axial) takes 4 numbers, type 3 (radial) 6; required.
+    let coords = match stype {
+        2 => dict_num_array(d, b"Coords", 4)?,
+        3 => dict_num_array(d, b"Coords", 6)?,
+        _ => Vec::new(),
+    };
+    if (stype == 2 && coords.len() != 4) || (stype == 3 && coords.len() != 6) {
+        return Err(Error(format!("shading type {stype} requires /Coords")));
+    }
     let matrix = {
         let m = dict_num_array(d, b"Matrix", 6)?;
         if m.len() == 6 {
@@ -169,6 +248,7 @@ fn shading_from_dict(store: &Store, name: Vec<u8>, v: &Val) -> Result<Shading> {
         stype,
         comps,
         domain,
+        coords,
         matrix,
         bbox,
         extend,
