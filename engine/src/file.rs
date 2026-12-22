@@ -12,18 +12,32 @@ pub enum FileData {
 }
 
 impl FileData {
-    /// Map the file read-only; fall back to reading it fully when mmap is not
-    /// available (truncated file, exotic filesystem, ...).
+    /// Map the file read-only. Prefer a provably-immutable mapping when the
+    /// platform can establish one (`map_if_safe`: memfd-sealed / fs-verity on
+    /// Linux); otherwise fall back to a plain read-only mapping, which is what
+    /// every production PDF reader uses. Only read the whole file into memory
+    /// when even the mapping is unavailable. The read-into-memory path is the
+    /// last resort on purpose: mapping a multi-gigabyte PDF must never balloon
+    /// RSS to the file size.
     pub fn open(path: &Path) -> Result<Self> {
         let file = std::fs::File::open(path)
             .map_err(|e| Error(format!("cannot open {}: {e}", path.display())))?;
-        // Safe read-only mapping; verifies the file is immutable.
         match memmap2::Mmap::map_if_safe(&file) {
             Ok(m) => Ok(Self::Mmap(m)),
             Err(_) => {
-                let mut buf = Vec::new();
-                std::fs::File::open(path)?.read_to_end(&mut buf)?;
-                Ok(Self::Owned(buf))
+                // SAFETY: read-only mapping of an immutable-for-our-purposes
+                // file. The only unsafety is the file being truncated or
+                // rewritten while mapped; a PDF reader opens files it does not
+                // mutate, and a concurrent truncation is no more hazardous here
+                // than in any mmap-based reader.
+                match unsafe { memmap2::Mmap::map(&file) } {
+                    Ok(m) => Ok(Self::Mmap(m)),
+                    Err(_) => {
+                        let mut buf = Vec::new();
+                        std::fs::File::open(path)?.read_to_end(&mut buf)?;
+                        Ok(Self::Owned(buf))
+                    }
+                }
             }
         }
     }
