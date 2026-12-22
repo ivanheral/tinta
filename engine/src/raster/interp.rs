@@ -106,6 +106,8 @@ struct GState {
     /// Fill alpha (`ca`) and stroke alpha (`CA`), set by `gs`. 1.0 = opaque.
     fill_alpha: f64,
     stroke_alpha: f64,
+    /// Blend mode id (see `gstate::BM_*`), set by `gs`. 0 = Normal.
+    blend: u8,
 }
 
 impl Default for GState {
@@ -130,6 +132,7 @@ impl Default for GState {
             },
             fill_alpha: 1.0,
             stroke_alpha: 1.0,
+            blend: BM_NORMAL,
         }
     }
 }
@@ -606,7 +609,15 @@ impl Interp {
             self.unsupported(b"gs");
             return;
         };
-        if g.smask.is_some() || g.bm != BM_NORMAL {
+        // Soft masks are not composited yet: hard-error so the caller falls
+        // back to MuPDF.
+        if g.smask.is_some() {
+            self.unsupported(b"gs");
+            return;
+        }
+        // Non-separable blend modes (and SoftLight) need compositing the
+        // engine lacks: hard-error.
+        if !crate::gstate::blend_separable(g.bm) {
             self.unsupported(b"gs");
             return;
         }
@@ -616,6 +627,7 @@ impl Interp {
         if g.stroke_alpha_set {
             self.gs.stroke_alpha = g.stroke_alpha;
         }
+        self.gs.blend = g.bm;
     }
 
     /// `Do`: paint a resolved Form XObject by recursing into its content with
@@ -1638,7 +1650,7 @@ impl Interp {
     /// blends into `out` in ONE pass over the clip region. Cebolla's hot path
     /// (a fill under a clip) otherwise pays two full-region passes (apply_clips
     /// then composite).
-    fn composite_clipped(&self, out: &mut Rgb, cov: &[u8], rgb: [u8; 3], alpha: f64) {
+    fn composite_clipped(&self, out: &mut Rgb, cov: &[u8], rgb: [u8; 3], alpha: f64, blend: u8) {
         let (rx0, ry0, rx1, ry1) =
             self.clip_bbox
                 .unwrap_or((0.0, 0.0, self.width as f64, self.height as f64));
@@ -1672,8 +1684,9 @@ impl Interp {
                         let iv = 255 - ci;
                         for ch in 0..3 {
                             let dst = band[b_rgb + x * 3 + ch] as u32;
+                            let b = blend_channel(blend, dst, rgb[ch] as u32);
                             band[b_rgb + x * 3 + ch] =
-                                ((dst * iv + rgb[ch] as u32 * ci + 127) / 255) as u8;
+                                ((dst * iv + b * ci + 127) / 255) as u8;
                         }
                     }
                 }
@@ -1697,7 +1710,8 @@ impl Interp {
                 // Fused clip-AND + blend in one pass (no buffer copy).
                 let raster = render_region(&device, self.width, self.height, rule, self.clip_bbox);
                 let a = self.gs.fill_alpha;
-                self.composite_clipped(out, raster.coverage(), self.gs.fill.rgb(), a);
+                let bl = self.gs.blend;
+                self.composite_clipped(out, raster.coverage(), self.gs.fill.rgb(), a, bl);
             }
             PaintMode::Stroke => {
                 let stroked = self.stroke_polys(&device);
@@ -1711,12 +1725,14 @@ impl Interp {
                 self.apply_clips(raster.coverage_mut());
                 self.apply_dash_duty(raster.coverage_mut());
                 let a = self.gs.stroke_alpha;
-                self.composite(out, raster.coverage(), self.gs.stroke.rgb(), a);
+                let bl = self.gs.blend;
+                self.composite(out, raster.coverage(), self.gs.stroke.rgb(), a, bl);
             }
             PaintMode::FillStroke(rule) => {
                 let raster = render_region(&device, self.width, self.height, rule, self.clip_bbox);
                 let af = self.gs.fill_alpha;
-                self.composite_clipped(out, raster.coverage(), self.gs.fill.rgb(), af);
+                let bl = self.gs.blend;
+                self.composite_clipped(out, raster.coverage(), self.gs.fill.rgb(), af, bl);
                 let stroked = self.stroke_polys(&device);
                 let mut raster = render_region(
                     &stroked,
@@ -1728,7 +1744,7 @@ impl Interp {
                 self.apply_clips(raster.coverage_mut());
                 self.apply_dash_duty(raster.coverage_mut());
                 let ast = self.gs.stroke_alpha;
-                self.composite(out, raster.coverage(), self.gs.stroke.rgb(), ast);
+                self.composite(out, raster.coverage(), self.gs.stroke.rgb(), ast, bl);
             }
         }
         self.path.clear();
@@ -1844,7 +1860,7 @@ impl Interp {
         }
     }
 
-    fn composite(&self, out: &mut Rgb, cov: &[u8], rgb: [u8; 3], alpha: f64) {
+    fn composite(&self, out: &mut Rgb, cov: &[u8], rgb: [u8; 3], alpha: f64, blend: u8) {
         // `cov` is bounded to the active clip region (render_region), so the
         // blend loop only walks that region — outside it coverage is zero.
         let (x0, y0, x1, y1) = match self.clip_bbox {
@@ -1878,8 +1894,9 @@ impl Interp {
                         let iv = 255 - ci;
                         for ch in 0..3 {
                             let dst = band[b_rgb + x * 3 + ch] as u32;
+                            let b = blend_channel(blend, dst, rgb[ch] as u32);
                             band[b_rgb + x * 3 + ch] =
-                                ((dst * iv + rgb[ch] as u32 * ci + 127) / 255) as u8;
+                                ((dst * iv + b * ci + 127) / 255) as u8;
                         }
                     }
                 }
@@ -1964,6 +1981,57 @@ fn invert_ctm(m: Ctm) -> Option<Ctm> {
         (c * f - d * e) / det,
         (b * e - a * f) / det,
     ]))
+}
+
+/// Separable blend function B(Cb, Cs) for a blend-mode id, returned in 0..255.
+/// `cb` is the backdrop, `cs` the source; Normal returns the source unchanged.
+/// The non-separable modes (and SoftLight) never reach here — `op_gs` rejects
+/// them — so this stays a simple per-channel table.
+fn blend_channel(mode: u8, cb: u32, cs: u32) -> u32 {
+    use crate::gstate::*;
+    if mode == BM_NORMAL {
+        return cs;
+    }
+    let cb = cb as f64 / 255.0;
+    let cs = cs as f64 / 255.0;
+    // HardLight helper: decides on `a`, blends `a` over `b`.
+    let hl = |a: f64, b: f64| {
+        if a <= 0.5 {
+            2.0 * a * b
+        } else {
+            1.0 - 2.0 * (1.0 - a) * (1.0 - b)
+        }
+    };
+    let r = match mode {
+        BM_MULTIPLY => cb * cs,
+        BM_SCREEN => cb + cs - cb * cs,
+        BM_OVERLAY => hl(cs, cb), // Overlay(Cb,Cs) = HardLight(Cs,Cb)
+        BM_DARKEN => cb.min(cs),
+        BM_LIGHTEN => cb.max(cs),
+        BM_COLOR_DODGE => {
+            if cs >= 1.0 {
+                if cb > 0.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else {
+                (cb / (1.0 - cs)).min(1.0)
+            }
+        }
+        BM_COLOR_BURN => {
+            if cs <= 0.0 {
+                0.0
+            } else {
+                1.0 - ((1.0 - cb) / cs).min(1.0)
+            }
+        }
+        BM_HARD_LIGHT => hl(cs, cb), // HardLight(Cb,Cs) = HL(Cs,Cb)
+        BM_DIFFERENCE => (cb - cs).abs(),
+        BM_EXCLUSION => cb + cs - 2.0 * cb * cs,
+        _ => cs,
+    };
+    (r.clamp(0.0, 1.0) * 255.0).round() as u32
 }
 
 /// Domain check for shading inputs: outside the domain → skip (extend off)
@@ -2352,6 +2420,27 @@ mod tests {
             .expect("run");
         let p = img.pixel(5, 5);
         assert!((p[0] as i32 - 127).abs() <= 1, "got {p:?}");
+    }
+
+    #[test]
+    fn gs_multiply_blend_darkens_backdrop() {
+        // Light-gray backdrop, then a mid-gray square with /BM /Multiply: the
+        // per-channel product replaces the source (0.7 x 0.5 -> ~0.35).
+        let g = crate::gstate::ExtGState {
+            name: b"M".to_vec(),
+            fill_alpha: 1.0,
+            fill_alpha_set: false,
+            stroke_alpha: 1.0,
+            stroke_alpha_set: false,
+            bm: crate::gstate::BM_MULTIPLY,
+            smask: None,
+        };
+        let img = Interp::new(64, 64)
+            .with_gstates(vec![g])
+            .run(b"0.7 g 0 0 64 64 re f /M gs 0.5 g 20 20 24 24 re f")
+            .expect("run");
+        let p = img.pixel(32, 32);
+        assert!((p[0] as i32 - 89).abs() <= 2, "multiply blend got {p:?}");
     }
 
     #[test]

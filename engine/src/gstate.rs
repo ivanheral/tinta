@@ -56,6 +56,16 @@ pub fn blend_id(name: &[u8]) -> u8 {
     }
 }
 
+/// Whether a blend mode uses a separable (per-channel) formula the engine can
+/// composite. The non-separable modes (Hue, Saturation, Color, Luminosity) and
+/// SoftLight need compositing the engine lacks: `gs` on them falls back.
+pub fn blend_separable(bm: u8) -> bool {
+    !matches!(
+        bm,
+        BM_HUE | BM_SATURATION | BM_COLOR | BM_LUMINOSITY | BM_SOFT_LIGHT
+    )
+}
+
 /// A soft mask (`/SMask`): the `/G` source object number plus the `/S` type
 /// (0 = Luminosity, 1 = Alpha). The mask itself is rendered separately.
 #[derive(Clone, Debug)]
