@@ -1168,14 +1168,14 @@ impl Interp {
             dxs[i] = p.x as f32;
             dys[i] = p.y as f32;
         }
-        // Coverage + colour-weighted accumulation buffers.
-        let np = w * h;
-        let mut cov = vec![0.0f32; np];
-        let mut cr = vec![0.0f32; np];
-        let mut cg = vec![0.0f32; np];
-        let mut cb = vec![0.0f32; np];
         let colors = &mesh.colors;
         let mask = self.clip_mask.as_deref();
+        let sw = 3 * w;
+        // Painter's order: the lattice folds on itself (the monster's warp
+        // makes ~half the Jacobian negative), so overlapping triangles must
+        // paint in lattice order — later over earlier — instead of averaging
+        // their colours. Non-folded lattices see one triangle per pixel and
+        // are unaffected.
         let row_pairs = n / vpr;
         for i in 0..row_pairs.saturating_sub(1) {
             for j in 0..(vpr - 1) {
@@ -1184,54 +1184,29 @@ impl Interp {
                 let c = (i + 1) * vpr + j;
                 let d = c + 1;
                 // Each lattice cell splits into triangles (a,b,c) and (b,d,c).
-                Self::mesh_accum(&dxs, &dys, colors, a, b, c, &mut cov, &mut cr, &mut cg, &mut cb, w, h, mask);
-                Self::mesh_accum(&dxs, &dys, colors, b, d, c, &mut cov, &mut cr, &mut cg, &mut cb, w, h, mask);
-            }
-        }
-        // Resolve: blend the accumulated colour over the page by coverage.
-        let sw = 3 * w;
-        for py in 0..h {
-            let row = py * w;
-            for px in 0..w {
-                let c = cov[row + px];
-                if c <= 0.0 {
-                    continue;
-                }
-                let cov8 = (c.clamp(0.0, 1.0) * 255.0) as u32;
-                if cov8 == 0 {
-                    continue;
-                }
-                let iv = 255 - cov8;
-                let r = (cr[row + px] / c).round() as u32;
-                let g = (cg[row + px] / c).round() as u32;
-                let b = (cb[row + px] / c).round() as u32;
-                let base = py * sw + px * 3;
-                for ch in 0..3 {
-                    let v = [r, g, b][ch];
-                    let dst = out.data[base + ch] as u32;
-                    out.data[base + ch] = ((dst * iv + v * cov8 + 127) / 255) as u8;
-                }
+                Self::mesh_paint(&dxs, &dys, colors, a, b, c, out, w, h, mask, sw);
+                Self::mesh_paint(&dxs, &dys, colors, b, d, c, out, w, h, mask, sw);
             }
         }
     }
 
-    /// Accumulate one mesh triangle's coverage (2x2 supersampled) and
-    /// colour-weighted sums into the shared buffers.
+    /// Paint one mesh triangle in painter's order: 2x2-supersampled coverage
+    /// composites the triangle's flat colour over the destination. Sub-pixel
+    /// triangles use the mean vertex colour (the intra-triangle gradient is
+    /// negligible at that size).
     #[allow(clippy::too_many_arguments)]
-    fn mesh_accum(
+    fn mesh_paint(
         dxs: &[f32],
         dys: &[f32],
         colors: &[[u8; 3]],
         t0: usize,
         t1: usize,
         t2: usize,
-        cov: &mut [f32],
-        cr: &mut [f32],
-        cg: &mut [f32],
-        cb: &mut [f32],
+        out: &mut Rgb,
         w: usize,
         h: usize,
         mask: Option<&[u8]>,
+        sw: usize,
     ) {
         let ax = dxs[t0] as f64;
         let ay = dys[t0] as f64;
@@ -1250,14 +1225,12 @@ impl Interp {
         if area.abs() < 1e-12 {
             return;
         }
-        // Sub-pixel triangles: the intra-triangle gradient is negligible, so
-        // use the mean vertex colour.
         let ca = colors[t0];
         let cb2 = colors[t1];
         let cc = colors[t2];
-        let ar = ((ca[0] as u32 + cb2[0] as u32 + cc[0] as u32) / 3) as f32;
-        let ag = ((ca[1] as u32 + cb2[1] as u32 + cc[1] as u32) / 3) as f32;
-        let ab = ((ca[2] as u32 + cb2[2] as u32 + cc[2] as u32) / 3) as f32;
+        let ar = (ca[0] as u32 + cb2[0] as u32 + cc[0] as u32) / 3;
+        let ag = (ca[1] as u32 + cb2[1] as u32 + cc[1] as u32) / 3;
+        let ab = (ca[2] as u32 + cb2[2] as u32 + cc[2] as u32) / 3;
         const SS: [(f64, f64); 4] = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)];
         for py in miny..=maxy {
             let fy0 = py as f64;
@@ -1282,7 +1255,6 @@ impl Interp {
                 if inside == 0 {
                     continue;
                 }
-                let coverage = inside as f32 / 4.0;
                 let idx = py * w + px;
                 let mc = match mask {
                     Some(mm) => mm[idx] as f32 / 255.0,
@@ -1291,11 +1263,16 @@ impl Interp {
                 if mc <= 0.0 {
                     continue;
                 }
-                let wgt = coverage * mc;
-                cov[idx] += wgt;
-                cr[idx] += wgt * ar;
-                cg[idx] += wgt * ag;
-                cb[idx] += wgt * ab;
+                let ci = ((inside as f32 / 4.0) * mc * 255.0) as u32;
+                if ci == 0 {
+                    continue;
+                }
+                let iv = 255 - ci;
+                let base = py * sw + px * 3;
+                for (ch, v) in [ar, ag, ab].iter().enumerate() {
+                    let dst = out.data[base + ch] as u32;
+                    out.data[base + ch] = ((dst * iv + *v * ci + 127) / 255) as u8;
+                }
             }
         }
     }
