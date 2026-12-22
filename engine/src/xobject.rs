@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 use crate::lex::{Dict, Val};
 use crate::pages::inherit;
 use crate::store::Store;
+use crate::xref::Entry;
 
 /// One resolved `/XObject` entry (subtype `/Form`, no `/Group`).
 #[derive(Clone, Debug)]
@@ -21,6 +22,136 @@ pub struct XObject {
     pub bbox: [f64; 4],
     /// `/Matrix` (identity when absent).
     pub matrix: [f64; 6],
+}
+
+/// One resolved `/XObject` entry of subtype `/Image` that the engine can
+/// stream-paint: geometry + sample mapping + the compressed stream's location
+/// in the file. Image data is read from disk row-band by row-band at paint
+/// time (never materialised), so a gigapixel image costs one row buffer, not
+/// gigabytes of RSS.
+#[derive(Clone, Debug)]
+pub struct ImageX {
+    pub name: Vec<u8>,
+    pub w: u32,
+    pub h: u32,
+    /// Samples per pixel: 1 = DeviceGray, 3 = DeviceRGB.
+    pub comps: u8,
+    /// `/Interpolate`: smooth (box-filter) resampling when true.
+    pub smooth: bool,
+    /// `/Decode` pairs (2*comps entries); empty when identity.
+    pub decode: Vec<f64>,
+    /// True when the stream is Flate-compressed (false = raw samples).
+    pub flate: bool,
+    /// Byte offset + length of the (compressed) stream in the source file.
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// Resolve a page's `/Resources/XObject` entries of subtype `/Image` that the
+/// engine can stream-paint: DeviceRGB/DeviceGray, 8 bpc, raw or single-stage
+/// Flate, no `/SMask`/`/Mask`/`/Group`, identity `/Matrix`, normal (file
+/// resident) objects. Everything else is skipped so `Do` falls back to MuPDF.
+pub fn page_images(store: &Store, page_obj: u32) -> Result<Vec<ImageX>> {
+    let Some(res) = inherit(store, page_obj, b"Resources")? else {
+        return Ok(Vec::new());
+    };
+    let Some(dict) = res
+        .as_dict()
+        .and_then(|d| d.get(b"XObject"))
+        .and_then(|s| s.as_dict())
+    else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for (name, val) in dict.iter() {
+        // Indirect reference to the stream object (inline images: skip).
+        let Some((num, _)) = val.as_ref() else {
+            continue;
+        };
+        let Some(obj) = store.get(num)? else {
+            continue;
+        };
+        let Some((sdict, start, len, _)) = obj.as_stream() else {
+            continue;
+        };
+        match sdict.get(b"Subtype") {
+            Some(Val::Name(n)) if n.as_ref() == b"Image" => {}
+            _ => continue,
+        }
+        // Masks/groups/rotations are not this path.
+        if sdict.get(b"SMask").is_some() || sdict.get(b"Mask").is_some() || sdict.get(b"Group").is_some()
+        {
+            continue;
+        }
+        if let Some(m) = num_array(sdict, b"Matrix", 6)? {
+            if m != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
+                continue;
+            }
+        }
+        let (Some(w), Some(h)) = (sdict.get_int(b"Width"), sdict.get_int(b"Height")) else {
+            continue;
+        };
+        if w <= 0 || h <= 0 {
+            continue;
+        }
+        let comps = match sdict.get(b"ColorSpace") {
+            Some(Val::Name(n)) if n.as_ref() == b"DeviceRGB" => 3,
+            Some(Val::Name(n)) if n.as_ref() == b"DeviceGray" => 1,
+            _ => continue,
+        };
+        if sdict.get_int(b"BitsPerComponent") != Some(8) {
+            continue;
+        }
+        // Filter: absent (raw samples) or a single FlateDecode; predictors
+        // and multi-stage chains stay with MuPDF.
+        let (filters, parms) = decompress::filter_chain(sdict);
+        let flate = match filters.len() {
+            0 => false,
+            1 => {
+                if filters[0] != *b"FlateDecode" || parms[0].predictor > 1 {
+                    continue;
+                }
+                true
+            }
+            _ => continue,
+        };
+        let Some(len) = len else {
+            continue;
+        };
+        // The stream must be a normal (file-resident) object: `start` is then
+        // a file offset, which is what the painter seeks to.
+        match store.xref.get(num) {
+            Some(Entry::Norm { .. }) => {}
+            _ => continue,
+        }
+        // /Decode: keep only when non-identity (painter fast-paths empty).
+        let decode = num_array(sdict, b"Decode", 2 * comps as usize)?
+            .filter(|d| {
+                d.iter().enumerate().any(|(i, v)| {
+                    if i % 2 == 0 {
+                        *v != 0.0
+                    } else {
+                        *v != 1.0
+                    }
+                })
+            })
+            .unwrap_or_default();
+        out.push(ImageX {
+            name: name.as_ref().to_vec(),
+            w: w as u32,
+            h: h as u32,
+            comps,
+            smooth: sdict
+                .get(b"Interpolate")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            decode,
+            flate,
+            offset: start as u64,
+            len,
+        });
+    }
+    Ok(out)
 }
 
 /// Numeric array of exactly `n` entries, or `None` when the key is absent.

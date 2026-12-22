@@ -15,8 +15,11 @@ use crate::error::{Error, Result};
 use crate::gstate::{ExtGState, BM_NORMAL};
 use crate::lex::{Parser, Val};
 use crate::shade::{ShadeFunc, Shading};
-use crate::xobject::XObject;
+use crate::xobject::{ImageX, XObject};
 use fearless_simd::{f64x4, SimdBase};
+use flate2::read::ZlibDecoder;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// 2x3 CTM stored row-major: `[a, b, c, d, e, f]`.
@@ -141,6 +144,83 @@ impl Default for GState {
     }
 }
 
+/// Horizontal/vertical box spec for one output axis slot: partial head slot
+/// with fractional weight, a full-weight range, optional partial tail.
+/// `total` is the summed weight (the box filter's divisor).
+struct AxisSpec {
+    j0: usize,
+    w0: f64,
+    f0: usize,
+    f1: usize,
+    j1: Option<usize>,
+    w1: f64,
+    total: f64,
+}
+
+impl AxisSpec {
+    /// Nearest sampling: a single slot at full weight.
+    fn single(j: usize) -> AxisSpec {
+        AxisSpec {
+            j0: j,
+            w0: 1.0,
+            f0: 0,
+            f1: 0,
+            j1: None,
+            w1: 0.0,
+            total: 1.0,
+        }
+    }
+
+    /// Box-filter spec from the overlap of `[lo, hi)` with integer slots.
+    fn from_span(lo: f64, hi: f64, n: usize) -> AxisSpec {
+        let mut pairs: Vec<(usize, f64)> = Vec::new();
+        let mut j = (lo.floor() as usize).min(n.saturating_sub(1));
+        let j_end = (hi.ceil() as usize).min(n);
+        while j < j_end {
+            let wgt = hi.min(j as f64 + 1.0) - lo.max(j as f64);
+            if wgt > 1e-12 {
+                pairs.push((j, wgt));
+            }
+            j += 1;
+        }
+        match pairs.len() {
+            0 => AxisSpec {
+                j0: 0,
+                w0: 0.0,
+                f0: 0,
+                f1: 0,
+                j1: None,
+                w1: 0.0,
+                total: 0.0,
+            },
+            1 => {
+                let (j, w) = pairs[0];
+                AxisSpec {
+                    j0: j,
+                    w0: w,
+                    f0: 0,
+                    f1: 0,
+                    j1: None,
+                    w1: 0.0,
+                    total: w,
+                }
+            }
+            _ => {
+                let last = pairs.len() - 1;
+                AxisSpec {
+                    j0: pairs[0].0,
+                    w0: pairs[0].1,
+                    f0: pairs[1].0,
+                    f1: pairs[last].0,
+                    j1: Some(pairs[last].0),
+                    w1: pairs[last].1,
+                    total: pairs.iter().map(|(_, w)| w).sum(),
+                }
+            }
+        }
+    }
+}
+
 /// What a painting operator does.
 #[derive(Clone, Copy)]
 enum PaintMode {
@@ -213,6 +293,11 @@ pub struct Interp {
     /// The page's resolved Form XObjects. Shared via `Arc` so nested `Do`
     /// recursion reuses them without deep-cloning content per level.
     xobjects: Arc<Vec<XObject>>,
+    /// The page's resolved Image XObjects (streamed from file at `Do` time).
+    images: Arc<Vec<ImageX>>,
+    /// Source file path: image streams are re-opened and seeked here at paint
+    /// time, so a gigapixel stream never touches the mmap'd bytes (RSS bound).
+    image_path: Option<PathBuf>,
     /// The page's resolved ExtGState entries (`gs` looks them up by name).
     gstates: Vec<ExtGState>,
     /// Current Form-XObject `Do` recursion depth (capped, see `XOBJ_DEPTH_CAP`).
@@ -237,6 +322,8 @@ impl Interp {
             subs: Vec::new(),
             shadings: Vec::new(),
             xobjects: Arc::new(Vec::new()),
+            images: Arc::new(Vec::new()),
+            image_path: None,
             gstates: Vec::new(),
             xobj_depth: 0,
             err: None,
@@ -264,6 +351,19 @@ impl Interp {
     /// Attach the page's resolved Form XObjects for recursive `Do` rendering.
     pub fn with_xobjects(mut self, xobjects: Vec<XObject>) -> Self {
         self.xobjects = Arc::new(xobjects);
+        self
+    }
+
+    /// Attach the page's resolved Image XObjects for streaming `Do` painting.
+    pub fn with_images(mut self, images: Vec<ImageX>) -> Self {
+        self.images = Arc::new(images);
+        self
+    }
+
+    /// Set the source file path: image streams are re-opened and seeked here
+    /// at paint time (RSS-safe for huge images).
+    pub fn with_image_path(mut self, path: PathBuf) -> Self {
+        self.image_path = Some(path);
         self
     }
 
@@ -672,6 +772,8 @@ impl Interp {
             subs: Vec::new(),
             shadings: self.shadings.clone(),
             xobjects: self.xobjects.clone(),
+            images: self.images.clone(),
+            image_path: self.image_path.clone(),
             gstates: self.gstates.clone(),
             xobj_depth: 0,
             err: None,
@@ -700,9 +802,10 @@ impl Interp {
     /// `Do`: paint a resolved Form XObject by recursing into its content with
     /// a nested interpreter that shares this framebuffer. XObject space maps
     /// to user space via its `/Matrix` and to device via the current CTM (the
-    /// same `CTM x Matrix` composition as `sh`). Image XObjects, transparency
-    /// groups and unknown names are absent from `xobjects`, so they error and
-    /// the caller falls back to MuPDF — never a blank paint.
+    /// same `CTM x Matrix` composition as `sh`). Image XObjects paint through
+    /// `paint_image` (streamed from file); transparency groups and unknown
+    /// names are absent from `xobjects`, so they error and the caller falls
+    /// back to MuPDF — never a blank paint.
     fn op_do(&mut self, args: &[Val], out: &mut Rgb) {
         let Some(Val::Name(name)) = args.first() else {
             self.unsupported(b"Do");
@@ -710,6 +813,21 @@ impl Interp {
         };
         let name: &[u8] = name;
         let Some(xo) = self.xobjects.iter().find(|x| x.name.as_slice() == name) else {
+            // Not a Form: a paintable Image XObject, if the page has one.
+            // (Cloned: the painter needs `&mut self` while the lookup borrows.)
+            if let Some(img) = self
+                .images
+                .iter()
+                .find(|i| i.name.as_slice() == name)
+                .cloned()
+            {
+                if let Err(e) = self.paint_image(&img, out) {
+                    if self.err.is_none() {
+                        self.err = Some(e);
+                    }
+                }
+                return;
+            }
             self.unsupported(b"Do");
             return;
         };
@@ -738,6 +856,8 @@ impl Interp {
             // the top-level interpreter.
             shadings: self.shadings.clone(),
             xobjects: self.xobjects.clone(),
+            images: self.images.clone(),
+            image_path: self.image_path.clone(),
             gstates: self.gstates.clone(),
             xobj_depth: self.xobj_depth + 1,
             err: None,
@@ -747,6 +867,222 @@ impl Interp {
                 self.err = Some(e);
             }
         }
+    }
+
+    /// Paint an Image XObject by streaming its samples from the file: RSS
+    /// safe (a gigapixel stream is read band by band, never materialised) and
+    /// orientation-correct (device space is y-down and the stream's first row
+    /// is the image top — verified against MuPDF). Axis-aligned CTMs only;
+    /// rotated CTMs, image alpha/blend and odd geometries fall back to MuPDF.
+    fn paint_image(&mut self, img: &ImageX, out: &mut Rgb) -> Result<()> {
+        let [a, b, c, d, e, f] = self.gs.ctm.0;
+        // Rotated CTM: the unit square maps to a tilted quad whose bbox would
+        // overdraw the corners. MuPDF handles it; this path does not.
+        if b.abs() > 1e-9 || c.abs() > 1e-9 || a == 0.0 || d == 0.0 {
+            self.unsupported(b"Do");
+            return Ok(());
+        }
+        // Opaque Normal only: alpha/blend on images stays with MuPDF.
+        if self.gs.fill_alpha < 1.0 || self.gs.blend != BM_NORMAL {
+            self.unsupported(b"Do");
+            return Ok(());
+        }
+        let Some(path) = self.image_path.clone() else {
+            self.unsupported(b"Do");
+            return Ok(());
+        };
+        // Unit square corners -> device bbox (axis-aligned: b == c == 0).
+        let xmin = e.min(a + e);
+        let xmax = e.max(a + e);
+        let ymin = f.min(d + f);
+        let ymax = f.max(d + f);
+        if !(xmin.is_finite() && xmax.is_finite() && ymin.is_finite() && ymax.is_finite()) {
+            return Ok(());
+        }
+        let dx0 = (xmin.floor().max(0.0)) as usize;
+        let dy0 = (ymin.floor().max(0.0)) as usize;
+        let dx1 = (xmax.ceil().min(out.width as f64)) as usize;
+        let dy1 = (ymax.ceil().min(out.height as f64)) as usize;
+        if dx1 <= dx0 || dy1 <= dy0 {
+            return Ok(());
+        }
+        let (tw, th) = (dx1 - dx0, dy1 - dy0);
+        let (w_img, h_img, comps) = (img.w as usize, img.h as usize, img.comps as usize);
+        if w_img == 0 || h_img == 0 || comps == 0 {
+            return Ok(());
+        }
+        // Device y -> image-row float. The stream's first row is the image
+        // top; device y = d*y_img + f with the page's y flip folded in.
+        let jfloat = |y: f64| h_img as f64 - (h_img as f64 / d) * (y - f);
+        // Iterate output rows so the source-row start is monotonic (the ring
+        // streams forward): d < 0 (page flip) -> ascending Y, else descending.
+        let y_order: Vec<usize> = if d < 0.0 {
+            (0..th).collect()
+        } else {
+            (0..th).rev().collect()
+        };
+        let box_y = img.smooth && h_img as f64 / th as f64 > 1.0;
+        let box_x = img.smooth && w_img as f64 / tw as f64 > 1.0;
+        // Column specs (random access within a row: no ordering constraint).
+        let colmap: Vec<AxisSpec> = (0..tw)
+            .map(|ox| {
+                if !box_x {
+                    let j = (((dx0 + ox) as f64 + 0.5 - e) / a * w_img as f64)
+                        .floor()
+                        .clamp(0.0, (w_img - 1) as f64) as usize;
+                    return AxisSpec::single(j);
+                }
+                let xa = (dx0 + ox) as f64;
+                let clo = (xa - e) / a * w_img as f64;
+                let chi = (xa + 1.0 - e) / a * w_img as f64;
+                AxisSpec::from_span(clo.min(chi), clo.max(chi), w_img)
+            })
+            .collect();
+        // Stream source from the file handle: the mmap'd bytes are never
+        // touched, so a gigapixel image costs one row buffer of RSS.
+        let mut file =
+            std::fs::File::open(&path).map_err(|e| Error(format!("image open: {e}")))?;
+        file.seek(SeekFrom::Start(img.offset))
+            .map_err(|e| Error(format!("image seek: {e}")))?;
+        let limited = file.take(img.len);
+        let mut src: Box<dyn Read> = if img.flate {
+            Box::new(ZlibDecoder::new(BufReader::with_capacity(64 * 1024, limited)))
+        } else {
+            Box::new(BufReader::with_capacity(64 * 1024, limited))
+        };
+        let row_bytes = w_img * comps;
+        let expected = (w_img * h_img * comps) as u64;
+        let mut read_total: u64 = 0;
+        let mut raw = vec![0u8; row_bytes];
+        let mut hrow = vec![0f64; tw * comps];
+        let mut acc = vec![0f64; tw * comps];
+        let decode = img.decode.as_slice();
+        let clip = self.clip_mask.as_deref();
+        let w_page = out.width as usize;
+        // Horizontally filter one raw row into weighted sums (`hrow`).
+        let hproc = |row: &[u8], hrow: &mut [f64]| {
+            for (ox, spec) in colmap.iter().enumerate() {
+                let base = ox * comps;
+                for ch in 0..comps {
+                    let mut v = spec.w0 * row[spec.j0 * comps + ch] as f64;
+                    let mut idx = spec.f0 * comps + ch;
+                    let end = spec.f1 * comps + ch;
+                    while idx < end {
+                        v += row[idx] as f64;
+                        idx += comps;
+                    }
+                    if let Some(j1) = spec.j1 {
+                        v += spec.w1 * row[j1 * comps + ch] as f64;
+                    }
+                    hrow[base + ch] = v;
+                }
+            }
+        };
+        // Circular ring of horizontally filtered rows (box mode), span+2 deep.
+        let span_cap = if box_y {
+            ((h_img as f64 / th as f64).ceil() as usize + 2).max(2)
+        } else {
+            1
+        };
+        let mut ring: Vec<Vec<f64>> = (0..span_cap).map(|_| vec![0f64; tw * comps]).collect();
+        let mut next_src: usize = 0;
+        let mut rowbuf = vec![0u8; tw * 3];
+        for &oy in &y_order {
+            let ya = (dy0 + oy) as f64;
+            // Source-row span for this output row: box edges (smooth
+            // downscale) or the single center-sampled row (nearest). Nearest
+            // is the span [j, j+1) at weight 1 — the same machinery as box.
+            let (lo, hi) = if box_y {
+                let ja = jfloat(ya);
+                let jb = jfloat(ya + 1.0);
+                (
+                    ja.min(jb).clamp(0.0, h_img as f64),
+                    ja.max(jb).clamp(0.0, h_img as f64),
+                )
+            } else {
+                let j = jfloat(ya + 0.5).floor().clamp(0.0, (h_img - 1) as f64);
+                (j, j + 1.0)
+            };
+            if hi - lo < 1e-12 {
+                continue;
+            }
+            let i0 = lo.floor() as usize;
+            let i1 = (hi.ceil() as usize).min(h_img);
+            let row_total = hi - lo;
+            // Stream raw rows up to i1 (forward; the ring is circular and
+            // span+2 deep, so consumed rows are never read back).
+            while next_src < i1 {
+                src.read_exact(&mut raw)
+                    .map_err(|e| Error(format!("image: stream truncated: {e}")))?;
+                read_total += row_bytes as u64;
+                if read_total > expected {
+                    return Err(Error("image: stream exceeds geometry".into()));
+                }
+                if box_y {
+                    hproc(&raw, &mut ring[next_src % span_cap]);
+                } else {
+                    hproc(&raw, &mut hrow);
+                }
+                next_src += 1;
+            }
+            acc.iter_mut().for_each(|v| *v = 0.0);
+            for j in i0..i1 {
+                let wgt = hi.min(j as f64 + 1.0) - lo.max(j as f64);
+                if wgt <= 0.0 {
+                    continue;
+                }
+                let src_row: &[f64] = if box_y {
+                    &ring[j % span_cap]
+                } else {
+                    &hrow
+                };
+                for (slot, v) in acc.iter_mut().zip(src_row.iter()) {
+                    *slot += wgt * v;
+                }
+            }
+            // Decoded row bytes, then blit under the clip.
+            for ox in 0..tw {
+                let denom = colmap[ox].total * row_total;
+                if denom <= 0.0 {
+                    continue;
+                }
+                for ch in 0..comps {
+                    let mut v = (acc[ox * comps + ch] / denom).round().clamp(0.0, 255.0);
+                    if !decode.is_empty() {
+                        let dl = decode[2 * ch];
+                        let dh = decode[2 * ch + 1];
+                        v = (dl + (v / 255.0) * (dh - dl)).clamp(0.0, 1.0) * 255.0;
+                    }
+                    let byte = v.round() as u8;
+                    rowbuf[ox * 3 + ch] = byte;
+                    if comps == 1 {
+                        rowbuf[ox * 3 + 1] = byte;
+                        rowbuf[ox * 3 + 2] = byte;
+                    }
+                }
+            }
+            let base = ((dy0 + oy) * w_page + dx0) * 3;
+            match clip {
+                None => out.data[base..base + tw * 3].copy_from_slice(&rowbuf),
+                Some(m) => {
+                    for ox in 0..tw {
+                        let cov = m[(dy0 + oy) * w_page + dx0 + ox] as u32;
+                        if cov == 0 {
+                            continue;
+                        }
+                        for ch in 0..3 {
+                            let i = base + ox * 3 + ch;
+                            let dst = out.data[i] as u32;
+                            out.data[i] = ((dst * (255 - cov)
+                                + rowbuf[ox * 3 + ch] as u32 * cov
+                                + 127)
+                                / 255) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `sh`: paint a type-1 (function-based) shading. Rows run in parallel
@@ -2946,5 +3282,179 @@ mod tests {
             .with_xobjects(vec![xo])
             .run(b"/Loop Do")
             .is_err());
+    }
+
+    /// Write a one-page PDF with a single Flate-compressed image XObject
+    /// (`/Im`), for the streaming-painter tests. `extra` appends image-dict
+    /// keys (e.g. `/Interpolate true`, `/Decode [...]`).
+    #[allow(clippy::too_many_arguments)]
+    fn write_image_pdf(
+        path: &std::path::Path,
+        w: u32,
+        h: u32,
+        cs: &[u8],
+        extra: &[u8],
+        samples: &[u8],
+        content: &[u8],
+        mb: &[u8],
+    ) {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(samples).unwrap();
+        let comp = enc.finish().unwrap();
+        let mut pdf: Vec<u8> = b"%PDF-1.4\n".to_vec();
+        let mut offsets: Vec<usize> = Vec::new();
+        let objs: Vec<String> = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [{}] /Resources << /XObject << /Im 4 0 R >> >> /Contents 5 0 R >>",
+                String::from_utf8_lossy(mb)
+            ),
+            format!(
+                "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /{} /BitsPerComponent 8 /Filter /FlateDecode /Length {} {} >>",
+                String::from_utf8_lossy(cs),
+                comp.len(),
+                String::from_utf8_lossy(extra)
+            ),
+            format!("<< /Length {} >>", content.len()),
+        ];
+        for (i, o) in objs.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            pdf.extend_from_slice(o.as_bytes());
+            if i == 3 || i == 4 {
+                pdf.extend_from_slice(b"\nstream\n");
+                pdf.extend_from_slice(if i == 3 { &comp } else { content });
+                pdf.extend_from_slice(b"\nendstream");
+            }
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", objs.len() + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for off in offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF",
+                objs.len() + 1,
+                xref
+            )
+            .as_bytes(),
+        );
+        std::fs::write(path, pdf).unwrap();
+    }
+
+    #[test]
+    fn image_xobject_box_downsample_and_orientation() {
+        // 4x4 RGB: column x carries R = x*85, row y carries B = y*85 (G=0).
+        let mut samples = vec![0u8; 4 * 4 * 3];
+        for y in 0..4 {
+            for x in 0..4 {
+                let i = (y * 4 + x) * 3;
+                samples[i] = (x * 85) as u8;
+                samples[i + 2] = (y * 85) as u8;
+            }
+        }
+        let dir = std::env::temp_dir();
+        let path = dir.join("tinta_test_img_box.pdf");
+        write_image_pdf(
+            &path,
+            4,
+            4,
+            b"DeviceRGB",
+            b"/Interpolate true",
+            &samples,
+            b"q 2 0 0 2 0 0 cm /Im Do Q",
+            b"0 0 4 4",
+        );
+        let doc = crate::Doc::open(&path).unwrap();
+        let images = doc.page_images(0).unwrap();
+        assert_eq!(images.len(), 1);
+        // 4x4 pt page -> 4x4 px with the y flip; cm 2 puts the image on
+        // device rows 2..4, box-filtered 2:1. Stream row 0 (top) must land
+        // on device row 2 (y-down), never flipped.
+        let img = Interp::with_initial_ctm(4, 4, &[], [1.0, 0.0, 0.0, -1.0, 0.0, 4.0])
+            .with_images(images)
+            .with_image_path(path.clone())
+            .run(b"q 2 0 0 2 0 0 cm /Im Do Q")
+            .unwrap();
+        assert_eq!(img.pixel(0, 2), [43, 0, 43]); // (0+85)/2 = 42.5 -> 43
+        assert_eq!(img.pixel(1, 2), [213, 0, 43]); // (170+255)/2 = 212.5 -> 213
+        assert_eq!(img.pixel(0, 3), [43, 0, 213]);
+        assert_eq!(img.pixel(1, 3), [213, 0, 213]);
+        assert_eq!(img.pixel(0, 0), [255, 255, 255]); // outside: white
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn image_gray_decode_maps_samples() {
+        // 2x2 DeviceGray all 255 with /Decode [0 0.5]: 1.0 -> 0.5 -> 127.5
+        // -> 128. 1:1 placement (nearest = identity here).
+        let samples = vec![255u8; 2 * 2];
+        let dir = std::env::temp_dir();
+        let path = dir.join("tinta_test_img_gray.pdf");
+        write_image_pdf(
+            &path,
+            2,
+            2,
+            b"DeviceGray",
+            b"/Decode [0 0.5]",
+            &samples,
+            b"q 2 0 0 2 0 0 cm /Im Do Q",
+            b"0 0 2 2",
+        );
+        let doc = crate::Doc::open(&path).unwrap();
+        let images = doc.page_images(0).unwrap();
+        assert_eq!(images.len(), 1);
+        let img = Interp::with_initial_ctm(2, 2, &[], [1.0, 0.0, 0.0, -1.0, 0.0, 2.0])
+            .with_images(images)
+            .with_image_path(path.clone())
+            .run(b"q 2 0 0 2 0 0 cm /Im Do Q")
+            .unwrap();
+        assert_eq!(img.pixel(0, 0), [128, 128, 128]);
+        assert_eq!(img.pixel(1, 1), [128, 128, 128]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn image_nearest_upscale_replicates() {
+        // 2x2 RGB: top row [black, white], bottom row [gray100, gray200].
+        // 4x4 device target -> 2x nearest: device cols 0,1 <- src col 0;
+        // cols 2,3 <- src col 1; device rows 0,1 <- stream row 0 (top).
+        let mut samples = vec![0u8; 2 * 2 * 3];
+        samples[0..3].copy_from_slice(&[0, 0, 0]);
+        samples[3..6].copy_from_slice(&[255, 255, 255]);
+        samples[6..9].copy_from_slice(&[100, 100, 100]);
+        samples[9..12].copy_from_slice(&[200, 200, 200]);
+        let dir = std::env::temp_dir();
+        let path = dir.join("tinta_test_img_up.pdf");
+        write_image_pdf(
+            &path,
+            2,
+            2,
+            b"DeviceRGB",
+            b"",
+            &samples,
+            b"q 4 0 0 4 0 0 cm /Im Do Q",
+            b"0 0 4 4",
+        );
+        let doc = crate::Doc::open(&path).unwrap();
+        let images = doc.page_images(0).unwrap();
+        let img = Interp::with_initial_ctm(4, 4, &[], [1.0, 0.0, 0.0, -1.0, 0.0, 4.0])
+            .with_images(images)
+            .with_image_path(path.clone())
+            .run(b"q 4 0 0 4 0 0 cm /Im Do Q")
+            .unwrap();
+        assert_eq!(img.pixel(0, 0), [0, 0, 0]);
+        assert_eq!(img.pixel(1, 1), [0, 0, 0]);
+        assert_eq!(img.pixel(2, 0), [255, 255, 255]);
+        assert_eq!(img.pixel(0, 3), [100, 100, 100]);
+        assert_eq!(img.pixel(3, 3), [200, 200, 200]);
+        let _ = std::fs::remove_file(&path);
     }
 }

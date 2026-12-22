@@ -123,6 +123,16 @@ impl Doc {
         gstate::page_gstates(&store, obj)
     }
 
+    /// The page's `/Resources/XObject` entries of subtype `/Image` that the
+    /// engine can stream-paint (DeviceRGB/DeviceGray, 8 bpc, raw or single
+    /// stage Flate, no masks). Image data stays on disk: the painter streams
+    /// it row-band by row-band at `Do` time.
+    pub fn page_images(&self, idx: u64) -> Result<Vec<xobject::ImageX>> {
+        let store = self.store();
+        let obj = pages::page_obj(&store, idx)?;
+        xobject::page_images(&store, obj)
+    }
+
     /// Resolve a single object as a Form XObject (decoded content plus
     /// `/Matrix`/`/BBox`), for soft-mask `/G` sources referenced by object
     /// number. `None` when the object is absent or not a `/Form` stream.
