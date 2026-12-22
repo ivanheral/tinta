@@ -53,6 +53,8 @@ enum Op {
     Pop,
     Index,
     Roll,
+    /// `n copy`: duplicate the top `n` stack elements in order (originals kept).
+    Copy,
     Cvi,
     Cvr,
     /// `if`/`ifelse` head: peek the condition, pop it, and jump when zero.
@@ -145,6 +147,7 @@ fn op_of(name: &[u8]) -> Option<Op> {
         b"pop" => Op::Pop,
         b"index" => Op::Index,
         b"roll" => Op::Roll,
+        b"copy" => Op::Copy,
         b"cvi" => Op::Cvi,
         b"cvr" => Op::Cvr,
         _ => return None,
@@ -876,6 +879,21 @@ impl Func4 {
                             let cut = st.len() - cnt;
                             st[cut..].rotate_right(j);
                         }
+                        Op::Copy => {
+                            // `n copy`: pop the count, then duplicate the top
+                            // n elements in order (originals stay below).
+                            let n = pop1(st)?;
+                            if !n.is_finite() || n < 0.0 {
+                                return Err(Error("bad copy count".into()));
+                            }
+                            let n = n as usize;
+                            let len = st.len();
+                            if n > len {
+                                return Err(Error("copy count exceeds stack".into()));
+                            }
+                            let copied: Vec<f64> = st[len - n..].to_vec();
+                            st.extend(copied);
+                        }
                         Op::Cvi => un(st, |a| a.trunc())?,
                         Op::Cvr => un(st, |a| a)?,
                         Op::IfHead(target) => {
@@ -975,6 +993,23 @@ mod tests {
         // `1 index` copies 8 -> top becomes 8.
         assert_eq!(ev("7 8 9 1 index", &[]), vec![8.0]);
         assert_eq!(ev("7 8 9 0 index", &[]), vec![9.0]);
+    }
+
+    #[test]
+    fn copy_duplicates_top_in_order() {
+        // `1 2 3 3 copy` -> stack 1 2 3 1 2 3; top 3 (deepest first) = [1,2,3].
+        assert_eq!(evn("1 2 3 3 copy", &[], 3), vec![1.0, 2.0, 3.0]);
+        // `1 2 2 copy` -> pop 2 -> 1 2 -> copy top 2 -> 1 2 1 2; top 2 = [1,2].
+        assert_eq!(evn("1 2 2 copy", &[], 2), vec![1.0, 2.0]);
+        // The arena's `2 copy` idiom: a b -> a b a b (originals kept).
+        assert_eq!(evn("7 8 2 copy", &[], 2), vec![7.0, 8.0]);
+    }
+
+    #[test]
+    fn copy_count_errors() {
+        // The count is validated at eval time, not compile time.
+        assert!(Func4::new(b"1 2 5 copy", &[]).unwrap().eval(&[], 1).is_err());
+        assert!(Func4::new(b"1 -1 copy", &[]).unwrap().eval(&[], 1).is_err());
     }
 
     #[test]
