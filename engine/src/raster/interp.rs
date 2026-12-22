@@ -2647,6 +2647,39 @@ mod tests {
     }
 
     #[test]
+    fn gs_smask_limits_coverage_to_mask_luminance() {
+        // Luminosity masks: white = opaque, black = transparent. The /G
+        // source paints black (luminance 0) over x∈[0,10), so the mask is
+        // transparent there; the rest of the buffer stays white (opaque).
+        // The black fill under /M gs survives only inside the opaque region.
+        let form = crate::xobject::XObject {
+            name: Vec::new(),
+            content: b"0 g 0 0 10 20 re f".to_vec(),
+            bbox: [0.0, 0.0, 20.0, 20.0],
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        };
+        let g = crate::gstate::ExtGState {
+            name: b"M".to_vec(),
+            fill_alpha: 1.0,
+            fill_alpha_set: false,
+            stroke_alpha: 1.0,
+            stroke_alpha_set: false,
+            bm: crate::gstate::BM_NORMAL,
+            smask: Some(crate::gstate::SoftMask {
+                g: 0,
+                s: 0,
+                form: Some(form),
+            }),
+        };
+        let img = Interp::new(20, 20)
+            .with_gstates(vec![g])
+            .run(b"/M gs 0 0 20 20 re f")
+            .expect("run");
+        assert_eq!(img.pixel(5, 5), [255, 255, 255], "transparent mask: vanishes");
+        assert_eq!(img.pixel(15, 5), [0, 0, 0], "opaque mask: black survives");
+    }
+
+    #[test]
     fn sh_type1_ignores_extend() {
         // Type-1 shadings have no /Extend (that key belongs to type 2/3):
         // out-of-domain pixels stay white even when the dict carries
