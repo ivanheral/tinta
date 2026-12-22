@@ -615,9 +615,8 @@ impl Interp {
             self.unsupported(b"gs");
             return;
         }
-        // Non-separable blend modes (and SoftLight) need compositing the
-        // engine lacks: hard-error.
-        if !crate::gstate::blend_separable(g.bm) {
+        // SoftLight lacks an implementation: hard-error (MuPDF fallback).
+        if !crate::gstate::blend_supported(g.bm) {
             self.unsupported(b"gs");
             return;
         }
@@ -1682,9 +1681,30 @@ impl Interp {
                             continue;
                         }
                         let iv = 255 - ci;
+                        // Non-separable modes blend the whole color at once.
+                        let nonsep = if crate::gstate::blend_separable(blend) {
+                            None
+                        } else {
+                            Some(blend_nonsep(
+                                blend,
+                                [
+                                    band[b_rgb + x * 3] as f64 / 255.0,
+                                    band[b_rgb + x * 3 + 1] as f64 / 255.0,
+                                    band[b_rgb + x * 3 + 2] as f64 / 255.0,
+                                ],
+                                [
+                                    rgb[0] as f64 / 255.0,
+                                    rgb[1] as f64 / 255.0,
+                                    rgb[2] as f64 / 255.0,
+                                ],
+                            ))
+                        };
                         for ch in 0..3 {
                             let dst = band[b_rgb + x * 3 + ch] as u32;
-                            let b = blend_channel(blend, dst, rgb[ch] as u32);
+                            let b = match nonsep {
+                                Some(nr) => (nr[ch].clamp(0.0, 1.0) * 255.0).round() as u32,
+                                None => blend_channel(blend, dst, rgb[ch] as u32),
+                            };
                             band[b_rgb + x * 3 + ch] =
                                 ((dst * iv + b * ci + 127) / 255) as u8;
                         }
@@ -1892,9 +1912,30 @@ impl Interp {
                             continue;
                         }
                         let iv = 255 - ci;
+                        // Non-separable modes blend the whole color at once.
+                        let nonsep = if crate::gstate::blend_separable(blend) {
+                            None
+                        } else {
+                            Some(blend_nonsep(
+                                blend,
+                                [
+                                    band[b_rgb + x * 3] as f64 / 255.0,
+                                    band[b_rgb + x * 3 + 1] as f64 / 255.0,
+                                    band[b_rgb + x * 3 + 2] as f64 / 255.0,
+                                ],
+                                [
+                                    rgb[0] as f64 / 255.0,
+                                    rgb[1] as f64 / 255.0,
+                                    rgb[2] as f64 / 255.0,
+                                ],
+                            ))
+                        };
                         for ch in 0..3 {
                             let dst = band[b_rgb + x * 3 + ch] as u32;
-                            let b = blend_channel(blend, dst, rgb[ch] as u32);
+                            let b = match nonsep {
+                                Some(nr) => (nr[ch].clamp(0.0, 1.0) * 255.0).round() as u32,
+                                None => blend_channel(blend, dst, rgb[ch] as u32),
+                            };
                             band[b_rgb + x * 3 + ch] =
                                 ((dst * iv + b * ci + 127) / 255) as u8;
                         }
@@ -2032,6 +2073,68 @@ fn blend_channel(mode: u8, cb: u32, cs: u32) -> u32 {
         _ => cs,
     };
     (r.clamp(0.0, 1.0) * 255.0).round() as u32
+}
+
+/// Luminance of an RGB color (components in 0..1), spec weights 0.30/0.59/0.11.
+fn lum_rgb(c: [f64; 3]) -> f64 {
+    0.30 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+}
+
+/// Rescale a color back into the [0,1] gamut at constant luminance (spec
+/// ClipColor): below-black components are pushed up, above-white pushed down.
+fn clip_color(c: [f64; 3]) -> [f64; 3] {
+    let l = lum_rgb(c);
+    let n = c[0].min(c[1]).min(c[2]);
+    let x = c[0].max(c[1]).max(c[2]);
+    let mut out = c;
+    if n < 0.0 {
+        for v in out.iter_mut() {
+            *v = l + (*v - l) * l / (l - n);
+        }
+    }
+    if x > 1.0 {
+        for v in out.iter_mut() {
+            *v = l + (*v - l) * (1.0 - l) / (x - l);
+        }
+    }
+    out
+}
+
+/// SetLum(C, l): shift every channel by (l - Lum(C)) so luminance becomes l,
+/// then clip into gamut.
+fn set_lum(c: [f64; 3], l: f64) -> [f64; 3] {
+    let d = l - lum_rgb(c);
+    clip_color([c[0] + d, c[1] + d, c[2] + d])
+}
+
+/// Sat(C): the channel spread max-min (a 0..1 saturation measure).
+fn sat(c: [f64; 3]) -> f64 {
+    c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
+}
+
+/// SetSat(C, s): pin the min channel to 0 and scale the spread to s, keeping
+/// the hue (relative differences). A gray input has no hue: returns black.
+fn set_sat(c: [f64; 3], s: f64) -> [f64; 3] {
+    let mn = c[0].min(c[1]).min(c[2]);
+    let spread = c[0].max(c[1]).max(c[2]) - mn;
+    if spread <= 0.0 {
+        return [0.0, 0.0, 0.0];
+    }
+    let k = s / spread;
+    [(c[0] - mn) * k, (c[1] - mn) * k, (c[2] - mn) * k]
+}
+
+/// Non-separable blend B(Cb, Cs) for Hue / Saturation / Color / Luminosity,
+/// computed on the whole color (components in 0..1), returned in 0..1.
+fn blend_nonsep(mode: u8, cb: [f64; 3], cs: [f64; 3]) -> [f64; 3] {
+    use crate::gstate::*;
+    match mode {
+        BM_HUE => set_lum(set_sat(cs, sat(cb)), lum_rgb(cb)),
+        BM_SATURATION => set_lum(set_sat(cb, sat(cs)), lum_rgb(cb)),
+        BM_COLOR => set_lum(cs, lum_rgb(cb)),
+        BM_LUMINOSITY => set_lum(cb, lum_rgb(cs)),
+        _ => cs,
+    }
 }
 
 /// Domain check for shading inputs: outside the domain → skip (extend off)
@@ -2441,6 +2544,27 @@ mod tests {
             .expect("run");
         let p = img.pixel(32, 32);
         assert!((p[0] as i32 - 89).abs() <= 2, "multiply blend got {p:?}");
+    }
+
+    #[test]
+    fn gs_luminosity_blend_takes_source_lightness() {
+        // /BM /Luminosity keeps the backdrop's hue+saturation but takes the
+        // source's luminance: a black source over gray drives it to black.
+        let g = crate::gstate::ExtGState {
+            name: b"L".to_vec(),
+            fill_alpha: 1.0,
+            fill_alpha_set: false,
+            stroke_alpha: 1.0,
+            stroke_alpha_set: false,
+            bm: crate::gstate::BM_LUMINOSITY,
+            smask: None,
+        };
+        let img = Interp::new(64, 64)
+            .with_gstates(vec![g])
+            .run(b"0.5 g 0 0 64 64 re f /L gs 0 g 20 20 24 24 re f")
+            .expect("run");
+        let p = img.pixel(32, 32);
+        assert_eq!(p, [0, 0, 0], "luminosity blend got {p:?}");
     }
 
     #[test]

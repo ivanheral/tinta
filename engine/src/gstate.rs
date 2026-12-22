@@ -66,6 +66,13 @@ pub fn blend_separable(bm: u8) -> bool {
     )
 }
 
+/// Whether the engine can composite a blend mode at all. The four
+/// non-separable modes are handled by `blend_nonsep`; only SoftLight lacks an
+/// implementation and falls back to MuPDF.
+pub fn blend_supported(bm: u8) -> bool {
+    bm != BM_SOFT_LIGHT
+}
+
 /// A soft mask (`/SMask`): the `/G` source object number plus the `/S` type
 /// (0 = Luminosity, 1 = Alpha). The mask itself is rendered separately.
 #[derive(Clone, Debug)]
