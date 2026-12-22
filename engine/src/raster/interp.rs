@@ -652,6 +652,11 @@ impl Interp {
                 let sh = sh.clone();
                 return self.op_sh_axial(&sh, out);
             }
+            3 => {
+                // Same ownership dance as type 2 (small `Func2` clone).
+                let sh = sh.clone();
+                return self.op_sh_radial(&sh, out);
+            }
             other => {
                 self.err = Some(Error(format!("sh: shading type {other} unsupported")));
                 return;
@@ -933,6 +938,13 @@ impl Interp {
         let sw = 3 * w;
         let comps = sh.comps;
         let extend = sh.extend;
+        // /Domain [t0 t1] maps the geometric parameter to the function
+        // input (default [0 1] = identity).
+        let (t0, t1) = if sh.domain.len() >= 2 {
+            (sh.domain[0], sh.domain[1])
+        } else {
+            (0.0, 1.0)
+        };
         let mask = self.clip_mask.as_ref();
         row_bands(
             &mut out.data,
@@ -950,25 +962,199 @@ impl Interp {
                         // Device -> shading space.
                         let sx = ia * cx + ic * cy + ie;
                         let sy = ib * cx + id * cy + iff;
-                        // Project onto the axis -> parameter t (0 at the start,
-                        // 1 at the end). A degenerate axis paints t = 0.
-                        let mut t = if denom > 0.0 {
+                        // Project onto the axis -> x' (0 at the start, 1 at
+                        // the end). A degenerate axis projects to 0.
+                        let x_prime = if denom > 0.0 {
                             ((sx - ax0) * dx + (sy - ay0) * dy) / denom
                         } else {
                             0.0
                         };
-                        // Extend clamps to the endpoints; otherwise skip.
-                        if t < 0.0 {
+                        // x' -> function input via /Domain; outside [0, 1] the
+                        // colour is flat at the extended end, or skipped.
+                        let t = if x_prime < 0.0 {
                             if !extend[0] {
                                 continue;
                             }
-                            t = 0.0;
-                        } else if t > 1.0 {
+                            t0
+                        } else if x_prime > 1.0 {
                             if !extend[1] {
                                 continue;
                             }
-                            t = 1.0;
+                            t1
+                        } else {
+                            t0 + (t1 - t0) * x_prime
+                        };
+                        let rgb = Color {
+                            cs: match comps {
+                                1 => 0,
+                                3 => 1,
+                                _ => 2,
+                            },
+                            v: f2.eval(t, comps),
                         }
+                        .rgb();
+                        let cov = match mask {
+                            Some(mm) => mm[(row0 + r) * w + x],
+                            None => 255,
+                        };
+                        if cov == 0 {
+                            continue;
+                        }
+                        let iv = (255 - cov) as u32;
+                        let ci = cov as u32;
+                        for ch in 0..3 {
+                            let dst = band[b_rgb + x * 3 + ch] as u32;
+                            band[b_rgb + x * 3 + ch] =
+                                ((dst * iv + rgb[ch] as u32 * ci + 127) / 255) as u8;
+                        }
+                    }
+                }
+            }),
+        );
+    }
+
+    /// `sh` type 3 (radial gradient): the spec's model is a painting order —
+    /// blend circles `c(s) = c0 + s·(c1−c0)`, `r(s) = r0 + s·(r1−r0)` painted
+    /// opaquely for increasing `s`, so a point takes the colour of the
+    /// GREATEST admissible `s` whose blend circle passes through it
+    /// (§8.7.4.5.4). Inverted per pixel as the quadratic
+    /// `a·s² + b·s + c = 0` with `a = |c1−c0|² − dr²`,
+    /// `b = −2·(p′·(c1−c0) + r0·dr)`, `c = |p′|² − r0²` (`p′` relative to
+    /// `c0`): `a ≈ 0` is the exact-45° cone (linear, not degenerate).
+    /// Admissible `s`: `[0, 1]` always, beyond either end only under the
+    /// matching `/Extend`, plus `r(s) ≥ 0`. Past the ends the colour is
+    /// FLAT at that end (`s` clamped only after admission). Both radii
+    /// zero paints nothing (SH34). Same device-region/clip machinery as
+    /// the axial path.
+    fn op_sh_radial(&mut self, sh: &Shading, out: &mut Rgb) {
+        let Some(ShadeFunc::Exponential(f2)) = sh.func.as_ref() else {
+            self.err = Some(Error("sh: radial shading needs a type-2 function".into()));
+            return;
+        };
+        if sh.coords.len() != 6 {
+            self.err = Some(Error("sh: radial shading /Coords malformed".into()));
+            return;
+        }
+        let [cx0, cy0, r0, cx1, cy1, r1] = [
+            sh.coords[0],
+            sh.coords[1],
+            sh.coords[2],
+            sh.coords[3],
+            sh.coords[4],
+            sh.coords[5],
+        ];
+        // SH34: both radii zero → nothing shall be painted.
+        if r0 <= 0.0 && r1 <= 0.0 {
+            return;
+        }
+        let dx = cx1 - cx0;
+        let dy = cy1 - cy0;
+        let dr = r1 - r0;
+        let a = dx * dx + dy * dy - dr * dr;
+        // Scale for the a≈0 guard: cancellation happens between terms of
+        // this magnitude, so the epsilon must track them.
+        let a_scale = (dx * dx + dy * dy + dr * dr).max(1.0);
+        // Shading space -> user (Matrix) -> device (CTM), as axial.
+        let m = Ctm(sh.matrix).then(self.gs.ctm);
+        let Some(inv) = invert_ctm(m) else {
+            return; // singular: nothing paintable
+        };
+        let [ia, ib, ic, id, ie, iff] = inv.0;
+        // Device region: /BBox mapped (else the page), intersected with clip.
+        let (mut rx0, mut ry0, mut rx1, mut ry1) = match sh.bbox {
+            Some([bx0, by0, bx1, by1]) => {
+                let p0 = m.apply(bx0, by0);
+                let p1 = m.apply(bx1, by1);
+                (
+                    p0.x.min(p1.x).floor().max(0.0),
+                    p0.y.min(p1.y).floor().max(0.0),
+                    p0.x.max(p1.x).ceil().min(self.width as f64),
+                    p0.y.max(p1.y).ceil().min(self.height as f64),
+                )
+            }
+            None => (0.0, 0.0, self.width as f64, self.height as f64),
+        };
+        if let Some((a, b, c, d)) = self.clip_bbox {
+            rx0 = rx0.max(a);
+            ry0 = ry0.max(b);
+            rx1 = rx1.min(c);
+            ry1 = ry1.min(d);
+        }
+        if rx1 <= rx0 || ry1 <= ry0 {
+            return;
+        }
+        let px0 = rx0 as usize;
+        let py0 = ry0 as usize;
+        let px1 = (rx1 as usize).min(self.width as usize);
+        let py1 = (ry1 as usize).min(self.height as usize);
+        let w = self.width as usize;
+        let sw = 3 * w;
+        let comps = sh.comps;
+        let extend = sh.extend;
+        // /Domain [t0 t1] maps the blend parameter to the function input.
+        let (t0, t1) = if sh.domain.len() >= 2 {
+            (sh.domain[0], sh.domain[1])
+        } else {
+            (0.0, 1.0)
+        };
+        let mask = self.clip_mask.as_ref();
+        row_bands(
+            &mut out.data,
+            py0,
+            py1,
+            sw,
+            &(|row0, band| {
+                let rows = band.len() / sw;
+                for r in 0..rows {
+                    let y = (row0 + r) as f64;
+                    let b_rgb = r * sw;
+                    for x in px0..px1 {
+                        let cx = x as f64 + 0.5;
+                        let cy = y + 0.5;
+                        // Device -> shading space; p' relative to c0.
+                        let sx = ia * cx + ic * cy + ie;
+                        let sy = ib * cx + id * cy + iff;
+                        let qx = sx - cx0;
+                        let qy = sy - cy0;
+                        let admissible = |s: f64| {
+                            (s >= 0.0 || extend[0])
+                                && (s <= 1.0 || extend[1])
+                                && (r0 + s * dr >= 0.0)
+                        };
+                        let b = -2.0 * (qx * dx + qy * dy + r0 * dr);
+                        let c = qx * qx + qy * qy - r0 * r0;
+                        // Greatest admissible root wins (painting order).
+                        let s = if a.abs() <= 1e-12 * a_scale {
+                            // Linear (45° cone): b·s + c = 0.
+                            if b.abs() <= 1e-12 {
+                                None
+                            } else {
+                                let s = -c / b;
+                                admissible(s).then_some(s)
+                            }
+                        } else {
+                            let disc = b * b - 4.0 * a * c;
+                            if disc < 0.0 {
+                                None
+                            } else {
+                                let root = disc.sqrt();
+                                let s1 = (-b + root) / (2.0 * a);
+                                let s2 = (-b - root) / (2.0 * a);
+                                let (hi, lo) = if s1 >= s2 { (s1, s2) } else { (s2, s1) };
+                                if admissible(hi) {
+                                    Some(hi)
+                                } else if admissible(lo) {
+                                    Some(lo)
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                        let Some(s) = s else {
+                            continue; // no admissible blend circle covers it
+                        };
+                        // Colour flat beyond the ends: clamp AFTER admission.
+                        let t = t0 + (t1 - t0) * s.clamp(0.0, 1.0);
                         let rgb = Color {
                             cs: match comps {
                                 1 => 0,
@@ -1819,6 +2005,141 @@ mod tests {
             .expect("run");
         assert_eq!(img.pixel(15, 5), [0, 0, 255]); // t > 1 -> clamped to blue
         assert_eq!(img.pixel(2, 5), [191, 0, 64]); // t = 0.25 (unchanged)
+    }
+
+    #[test]
+    fn sh_axial_domain_maps_t() {
+        // /Domain [t0 t1] maps the projection x' to the function input:
+        // x' = 0.25 with domain [0.25 0.75] -> t = 0.375.
+        let mut sh = sh_test_axial([0.0, 0.0, 1.0], [0.0, 0.0, 10.0, 0.0], [false, false]);
+        sh.domain = vec![0.25, 0.75];
+        let img = Interp::with_shadings(20, 20, &[sh])
+            .run(b"/Sh sh")
+            .expect("run");
+        assert_eq!(img.pixel(2, 5), [159, 0, 96]); // t = 0.375
+        assert_eq!(img.pixel(15, 5), [255, 255, 255]); // x' > 1, no extend
+    }
+
+    /// Type 3 (radial) test shading: red -> `c1` between the two circles
+    /// (`/Coords [x0 y0 r0 x1 y1 r1]`), exponential function with N = 1.
+    fn sh_test_radial(
+        c1: [f64; 3],
+        coords: [f64; 6],
+        extend: [bool; 2],
+        domain: Vec<f64>,
+    ) -> crate::shade::Shading {
+        crate::shade::Shading {
+            name: b"Sh".to_vec(),
+            stype: 3,
+            comps: 3,
+            domain,
+            coords: coords.to_vec(),
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            bbox: None,
+            extend,
+            func: Some(crate::shade::ShadeFunc::Exponential(crate::shade::Func2 {
+                c0: vec![1.0, 0.0, 0.0],
+                c1: c1.to_vec(),
+                n: 1.0,
+            })),
+        }
+    }
+
+    /// Concentric point-to-circle radial: centres at pixel-center coords
+    /// (x.5) so probes land on exact distances. r0 = 0, r1 = 80.
+    const SH_RADIAL_CONC: [f64; 6] = [100.5, 100.5, 0.0, 100.5, 100.5, 80.0];
+
+    #[test]
+    fn sh_radial_concentric_point_to_circle() {
+        // The ordinary radial-gradient shape: t = rho / 80 (radius
+        // interpolates linearly, not by area). Pixel centers: (100.5,
+        // 100.5) = center, then rho = 20 / 40 / 80 / 90 along x.
+        let sh = sh_test_radial([0.0, 0.0, 1.0], SH_RADIAL_CONC, [false, false], Vec::new());
+        let img = Interp::with_shadings(200, 200, &[sh])
+            .run(b"/Sh sh")
+            .expect("run");
+        assert_eq!(img.pixel(100, 100), [255, 0, 0]); // center -> t = 0
+        assert_eq!(img.pixel(120, 100), [191, 0, 64]); // t = 0.25
+        assert_eq!(img.pixel(140, 100), [128, 0, 128]); // t = 0.5
+        assert_eq!(img.pixel(180, 100), [0, 0, 255]); // t = 1
+        assert_eq!(img.pixel(190, 100), [255, 255, 255]); // s > 1, no extend
+    }
+
+    #[test]
+    fn sh_radial_extend_flattens_colour() {
+        // Extend[1]: s past 1 is admitted (geometry keeps moving) but the
+        // colour is flat at t1 (SH39) — clamp AFTER admission.
+        let sh = sh_test_radial([0.0, 0.0, 1.0], SH_RADIAL_CONC, [false, true], Vec::new());
+        let img = Interp::with_shadings(200, 200, &[sh])
+            .run(b"/Sh sh")
+            .expect("run");
+        assert_eq!(img.pixel(190, 100), [0, 0, 255]); // s = 1.125 -> flat t1
+        assert_eq!(img.pixel(100, 100), [255, 0, 0]); // center unchanged
+    }
+
+    #[test]
+    fn sh_radial_greatest_s_wins() {
+        // Selection-rule test (the most-misimplemented clause): start
+        // circle (60.5, 100.5) r0 = 10, end (140.5, 100.5) r1 = 50; the
+        // probe (70.5, 100.5) lies ON both the s=0 circle (distance 10 =
+        // r0) and the s=0.5 circle (center (100.5, 100.5), radius 30).
+        // Opaque increasing-s painting -> the GREATEST s wins: t = 0.5,
+        // not 0.0 (the smallest root).
+        let two_roots = [60.5, 100.5, 10.0, 140.5, 100.5, 50.0];
+        let sh = sh_test_radial([0.0, 0.0, 1.0], two_roots, [false, false], Vec::new());
+        let img = Interp::with_shadings(200, 200, &[sh])
+            .run(b"/Sh sh")
+            .expect("run");
+        assert_eq!(img.pixel(70, 100), [128, 0, 128]);
+    }
+
+    #[test]
+    fn sh_radial_cone_greatest_s_or_extend() {
+        // Cone (neither circle inside the other): start (60.5, 100.5)
+        // r0 = 25, end (140.5, 100.5) r1 = 45; probe (100.5, 100.5) has
+        // roots s = 1.0833 and s = 0.15. With Extend[1] the greater root
+        // wins (flat t1); without it, the greater is inadmissible and the
+        // smaller (0.15) is the greatest ADMISSIBLE s.
+        let cone = [60.5, 100.5, 25.0, 140.5, 100.5, 45.0];
+        let ext = sh_test_radial([0.0, 0.0, 1.0], cone, [true, true], Vec::new());
+        let img = Interp::with_shadings(200, 200, &[ext])
+            .run(b"/Sh sh")
+            .expect("run");
+        assert_eq!(img.pixel(100, 100), [0, 0, 255]); // s = 1.0833 -> flat t1
+        let no_ext = sh_test_radial([0.0, 0.0, 1.0], cone, [false, false], Vec::new());
+        let img = Interp::with_shadings(200, 200, &[no_ext])
+            .run(b"/Sh sh")
+            .expect("run");
+        assert_eq!(img.pixel(100, 100), [217, 0, 38]); // t = 0.15
+    }
+
+    #[test]
+    fn sh_radial_both_radii_zero_paints_nothing() {
+        // SH34 verbatim: "If both are 0, nothing shall be painted" — even
+        // with /Extend [true true].
+        let nothing = [100.5, 100.5, 0.0, 140.5, 100.5, 0.0];
+        let sh = sh_test_radial([0.0, 0.0, 1.0], nothing, [true, true], Vec::new());
+        let img = Interp::with_shadings(200, 200, &[sh])
+            .run(b"/Sh sh")
+            .expect("run");
+        assert_eq!(img.pixel(100, 100), [255, 255, 255]);
+        assert_eq!(img.pixel(120, 100), [255, 255, 255]);
+    }
+
+    #[test]
+    fn sh_radial_domain_maps_t() {
+        // /Domain [0.25 0.75]: s = 0 -> t = 0.25, s = 1 -> t = 0.75.
+        let sh = sh_test_radial(
+            [0.0, 0.0, 1.0],
+            SH_RADIAL_CONC,
+            [false, false],
+            vec![0.25, 0.75],
+        );
+        let img = Interp::with_shadings(200, 200, &[sh])
+            .run(b"/Sh sh")
+            .expect("run");
+        assert_eq!(img.pixel(100, 100), [191, 0, 64]); // s = 0 -> t = 0.25
+        assert_eq!(img.pixel(180, 100), [64, 0, 191]); // s = 1 -> t = 0.75
     }
 
     #[test]
