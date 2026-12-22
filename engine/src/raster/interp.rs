@@ -657,6 +657,12 @@ impl Interp {
                 let sh = sh.clone();
                 return self.op_sh_radial(&sh, out);
             }
+            5 => {
+                // Type-5 lattice mesh. The `Arc`'d mesh makes the clone cheap;
+                // `op_sh_mesh` rasterises the triangles with Gouraud shading.
+                let sh = sh.clone();
+                return self.op_sh_mesh(&sh, out);
+            }
             other => {
                 self.err = Some(Error(format!("sh: shading type {other} unsupported")));
                 return;
@@ -1011,6 +1017,165 @@ impl Interp {
                 }
             }),
         );
+    }
+
+    /// `sh` type 5 (lattice mesh): rasterise the triangles with coverage
+    /// accumulation. The arena's lattices are irregular with sub-pixel
+    /// triangles, so each triangle contributes a fractional coverage (2x2
+    /// supersampled) and a colour-weighted sum to every pixel it touches; the
+    /// final colour is the coverage-weighted average, blended over the page.
+    fn op_sh_mesh(&mut self, sh: &Shading, out: &mut Rgb) {
+        let Some(mesh) = sh.mesh.as_ref() else {
+            self.err = Some(Error("sh: mesh shading without mesh data".into()));
+            return;
+        };
+        let vpr = mesh.verts_per_row;
+        let n = mesh.coords.len();
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if vpr < 2 || n < vpr * 2 || w == 0 || h == 0 {
+            return;
+        }
+        // Shading space -> user (Matrix) -> device (CTM), as the other types.
+        let m = self.gs.ctm.then(Ctm(sh.matrix));
+        // Device-space vertices, kept as f32 to bound the footprint.
+        let mut dxs = vec![0.0f32; n];
+        let mut dys = vec![0.0f32; n];
+        for i in 0..n {
+            let p = m.apply(mesh.coords[i].0 as f64, mesh.coords[i].1 as f64);
+            dxs[i] = p.x as f32;
+            dys[i] = p.y as f32;
+        }
+        // Coverage + colour-weighted accumulation buffers.
+        let np = w * h;
+        let mut cov = vec![0.0f32; np];
+        let mut cr = vec![0.0f32; np];
+        let mut cg = vec![0.0f32; np];
+        let mut cb = vec![0.0f32; np];
+        let colors = &mesh.colors;
+        let mask = self.clip_mask.as_deref();
+        let row_pairs = n / vpr;
+        for i in 0..row_pairs.saturating_sub(1) {
+            for j in 0..(vpr - 1) {
+                let a = i * vpr + j;
+                let b = a + 1;
+                let c = (i + 1) * vpr + j;
+                let d = c + 1;
+                // Each lattice cell splits into triangles (a,b,c) and (b,d,c).
+                Self::mesh_accum(&dxs, &dys, colors, a, b, c, &mut cov, &mut cr, &mut cg, &mut cb, w, h, mask);
+                Self::mesh_accum(&dxs, &dys, colors, b, d, c, &mut cov, &mut cr, &mut cg, &mut cb, w, h, mask);
+            }
+        }
+        // Resolve: blend the accumulated colour over the page by coverage.
+        let sw = 3 * w;
+        for py in 0..h {
+            let row = py * w;
+            for px in 0..w {
+                let c = cov[row + px];
+                if c <= 0.0 {
+                    continue;
+                }
+                let cov8 = (c.clamp(0.0, 1.0) * 255.0) as u32;
+                if cov8 == 0 {
+                    continue;
+                }
+                let iv = 255 - cov8;
+                let r = (cr[row + px] / c).round() as u32;
+                let g = (cg[row + px] / c).round() as u32;
+                let b = (cb[row + px] / c).round() as u32;
+                let base = py * sw + px * 3;
+                for ch in 0..3 {
+                    let v = [r, g, b][ch];
+                    let dst = out.data[base + ch] as u32;
+                    out.data[base + ch] = ((dst * iv + v * cov8 + 127) / 255) as u8;
+                }
+            }
+        }
+    }
+
+    /// Accumulate one mesh triangle's coverage (2x2 supersampled) and
+    /// colour-weighted sums into the shared buffers.
+    #[allow(clippy::too_many_arguments)]
+    fn mesh_accum(
+        dxs: &[f32],
+        dys: &[f32],
+        colors: &[[u8; 3]],
+        t0: usize,
+        t1: usize,
+        t2: usize,
+        cov: &mut [f32],
+        cr: &mut [f32],
+        cg: &mut [f32],
+        cb: &mut [f32],
+        w: usize,
+        h: usize,
+        mask: Option<&[u8]>,
+    ) {
+        let ax = dxs[t0] as f64;
+        let ay = dys[t0] as f64;
+        let bx = dxs[t1] as f64;
+        let by = dys[t1] as f64;
+        let cx = dxs[t2] as f64;
+        let cy = dys[t2] as f64;
+        let minx = ax.min(bx).min(cx).floor().max(0.0) as usize;
+        let maxx = ax.max(bx).max(cx).ceil().min(w as f64 - 1.0) as usize;
+        let miny = ay.min(by).min(cy).floor().max(0.0) as usize;
+        let maxy = ay.max(by).max(cy).ceil().min(h as f64 - 1.0) as usize;
+        if minx > maxx || miny > maxy {
+            return;
+        }
+        let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+        if area.abs() < 1e-12 {
+            return;
+        }
+        // Sub-pixel triangles: the intra-triangle gradient is negligible, so
+        // use the mean vertex colour.
+        let ca = colors[t0];
+        let cb2 = colors[t1];
+        let cc = colors[t2];
+        let ar = ((ca[0] as u32 + cb2[0] as u32 + cc[0] as u32) / 3) as f32;
+        let ag = ((ca[1] as u32 + cb2[1] as u32 + cc[1] as u32) / 3) as f32;
+        let ab = ((ca[2] as u32 + cb2[2] as u32 + cc[2] as u32) / 3) as f32;
+        const SS: [(f64, f64); 4] = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)];
+        for py in miny..=maxy {
+            let fy0 = py as f64;
+            for px in minx..=maxx {
+                let fx0 = px as f64;
+                let mut inside = 0u32;
+                for &(ox, oy) in &SS {
+                    let fx = fx0 + ox;
+                    let fy = fy0 + oy;
+                    let e0 = (bx - fx) * (cy - fy) - (by - fy) * (cx - fx);
+                    let e1 = (cx - fx) * (ay - fy) - (cy - fy) * (ax - fx);
+                    let e2 = (ax - fx) * (by - fy) - (ay - fy) * (bx - fx);
+                    let hit = if area > 0.0 {
+                        e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0
+                    } else {
+                        e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0
+                    };
+                    if hit {
+                        inside += 1;
+                    }
+                }
+                if inside == 0 {
+                    continue;
+                }
+                let coverage = inside as f32 / 4.0;
+                let idx = py * w + px;
+                let mc = match mask {
+                    Some(mm) => mm[idx] as f32 / 255.0,
+                    None => 1.0,
+                };
+                if mc <= 0.0 {
+                    continue;
+                }
+                let wgt = coverage * mc;
+                cov[idx] += wgt;
+                cr[idx] += wgt * ar;
+                cg[idx] += wgt * ag;
+                cb[idx] += wgt * ab;
+            }
+        }
     }
 
     /// `sh` type 3 (radial gradient): the spec's model is a painting order —
@@ -2058,6 +2223,7 @@ mod tests {
             matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             bbox: None,
             extend,
+            mesh: None,
             func: Some(crate::shade::ShadeFunc::Ps(
                 crate::raster::func::Func4::new(prog.as_bytes(), domain).expect("compile"),
             )),
@@ -2076,6 +2242,7 @@ mod tests {
             matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             bbox: None,
             extend,
+            mesh: None,
             func: Some(crate::shade::ShadeFunc::Exponential(crate::shade::Func2 {
                 c0: vec![1.0, 0.0, 0.0],
                 c1: c1.to_vec(),
@@ -2093,6 +2260,32 @@ mod tests {
             .expect("run");
         assert_eq!(img.pixel(5, 5), [0, 255, 0]);
         assert_eq!(img.pixel(15, 5), [255, 255, 255]);
+    }
+
+    #[test]
+    fn sh_mesh_uniform_lattice_paints() {
+        // A 2x2 lattice covering (0,0)-(10,10), all red: the interior is fully
+        // covered (red), the exterior stays white. Validates the type-5
+        // dispatch + coverage-accumulation rasteriser end to end.
+        let sh = crate::shade::Shading {
+            name: b"Sh".to_vec(),
+            stype: 5,
+            comps: 3,
+            domain: Vec::new(),
+            coords: Vec::new(),
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            bbox: None,
+            extend: [false, false],
+            func: None,
+            mesh: Some(Arc::new(crate::shade::MeshData {
+                verts_per_row: 2,
+                coords: vec![(0.0, 0.0), (10.0, 0.0), (0.0, 10.0), (10.0, 10.0)],
+                colors: vec![[255, 0, 0]; 4],
+            })),
+        };
+        let img = Interp::with_shadings(20, 20, &[sh]).run(b"/Sh sh").expect("run");
+        assert_eq!(img.pixel(5, 5), [255, 0, 0]);
+        assert_eq!(img.pixel(15, 15), [255, 255, 255]);
     }
 
     #[test]
@@ -2169,6 +2362,7 @@ mod tests {
             matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             bbox: None,
             extend,
+            mesh: None,
             func: Some(crate::shade::ShadeFunc::Exponential(crate::shade::Func2 {
                 c0: vec![1.0, 0.0, 0.0],
                 c1: c1.to_vec(),

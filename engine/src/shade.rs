@@ -12,6 +12,7 @@ use crate::lex::{Dict, Val};
 use crate::pages::inherit;
 use crate::raster::func::Func4;
 use crate::store::Store;
+use std::sync::Arc;
 
 /// Decompression budget for function streams (the arena's unrolled
 /// programs reach a few MB; 64 MB keeps zip-bomb style payloads out).
@@ -77,6 +78,21 @@ pub struct Shading {
     pub extend: [bool; 2],
     /// The color function (type 2 exponential or type 4 PostScript).
     pub func: Option<ShadeFunc>,
+    /// Type-5 lattice mesh (None for types 1-3). Held behind an `Arc` so the
+    /// per-paint clone in `op_sh` only bumps a refcount.
+    pub mesh: Option<Arc<MeshData>>,
+}
+
+/// A type-5 lattice-form Gouraud triangle mesh: lattice width plus row-major
+/// vertex coordinates and colors in shading space.
+#[derive(Clone, Debug)]
+pub struct MeshData {
+    pub verts_per_row: usize,
+    /// Shading-space vertex coordinates (f32 keeps a 9M-vertex lattice near
+    /// the RSS budget; precision is ample for device-space rasterisation).
+    pub coords: Vec<(f32, f32)>,
+    /// Per-vertex colour as 8-bit samples; the render normalises by /255.
+    pub colors: Vec<[u8; 3]>,
 }
 
 fn dict_num_array(d: &Dict, key: &[u8], n: usize) -> Result<Vec<f64>> {
@@ -184,8 +200,19 @@ fn resolve_function(store: &Store, v: &Val) -> Result<Option<ShadeFunc>> {
 }
 
 fn shading_from_dict(store: &Store, name: Vec<u8>, v: &Val) -> Result<Shading> {
-    let Some(d) = v.as_dict() else {
-        return Err(Error("shading entry is not a dict".into()));
+    // A shading is a dict (types 1-3) or a stream (type 4/5/6 meshes carry
+    // their vertex data inline). Extract the dict plus any inline data.
+    let (d, inline): (&Dict, Option<&[u8]>);
+    match v {
+        Val::Dict(dict) => {
+            d = dict;
+            inline = None;
+        }
+        Val::Stream { dict, data, .. } => {
+            d = dict;
+            inline = Some(data);
+        }
+        _ => return Err(Error("shading entry is not a dict".into())),
     };
     let stype = d.get_int(b"ShadingType").unwrap_or(1);
     let comps = match d.get(b"ColorSpace") {
@@ -263,6 +290,11 @@ fn shading_from_dict(store: &Store, name: Vec<u8>, v: &Val) -> Result<Shading> {
         Some(f) => resolve_function(store, f)?,
         None => None,
     };
+    let mesh = if stype == 5 {
+        Some(Arc::new(parse_mesh(d, inline, comps)?))
+    } else {
+        None
+    };
     Ok(Shading {
         name,
         stype,
@@ -273,6 +305,122 @@ fn shading_from_dict(store: &Store, name: Vec<u8>, v: &Val) -> Result<Shading> {
         bbox,
         extend,
         func,
+        mesh,
+    })
+}
+
+/// Big-endian bit reader over a decompressed mesh stream.
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+    fn read(&mut self, n: usize) -> Result<u64> {
+        if n == 0 {
+            return Ok(0);
+        }
+        let total = self.data.len() * 8;
+        if self.pos + n > total {
+            return Err(Error("mesh data truncated".into()));
+        }
+        let mut acc = 0u64;
+        for _ in 0..n {
+            let byte = self.data[self.pos >> 3];
+            let bit = (byte >> (7 - (self.pos & 7))) & 1;
+            acc = (acc << 1) | bit as u64;
+            self.pos += 1;
+        }
+        Ok(acc)
+    }
+    fn bits_left(&self) -> usize {
+        self.data.len() * 8 - self.pos
+    }
+}
+
+/// Map an integer sample of `bits` width through its /Decode pair
+/// (default [0, 1]).
+fn map_sample(s: u64, bits: usize, lo: f64, hi: f64) -> f64 {
+    if bits == 0 {
+        return lo;
+    }
+    let denom = ((1u64 << bits) - 1) as f64;
+    if denom <= 0.0 {
+        return lo;
+    }
+    lo + (s as f64) * (hi - lo) / denom
+}
+
+fn decode_at(decode: &[f64], i: usize) -> (f64, f64) {
+    match (decode.get(i), decode.get(i + 1)) {
+        (Some(lo), Some(hi)) => (*lo, *hi),
+        _ => (0.0, 1.0),
+    }
+}
+
+/// Decode a type-5 lattice mesh: per-vertex coordinates (BitsPerCoordinate
+/// bits, /Decode-mapped) and colour components (BitsPerComponent bits). Type
+/// 5 carries no edge flags; the lattice is triangulated at raster time.
+fn parse_mesh(d: &Dict, inline: Option<&[u8]>, comps: usize) -> Result<MeshData> {
+    let data = inline.ok_or_else(|| Error("mesh shading is not a stream".into()))?;
+    let vpr = d
+        .get_int(b"VerticesPerRow")
+        .and_then(|n| if n >= 2 { Some(n as usize) } else { None })
+        .ok_or_else(|| Error("mesh /VerticesPerRow missing or < 2".into()))?;
+    let bpc = d.get_int(b"BitsPerCoordinate").unwrap_or(0).max(0) as usize;
+    let bcomp = d.get_int(b"BitsPerComponent").unwrap_or(8).max(1) as usize;
+    let decode = num_array_any(d, b"Decode")?;
+    // Decompress (FlateDecode / Fl only, as for functions).
+    let mut raw = data.to_vec();
+    if let Some(f) = d.get(b"Filter") {
+        let filters: Vec<Vec<u8>> = match f {
+            Val::Name(n) => vec![n.as_ref().to_vec()],
+            Val::Array(items) => items
+                .iter()
+                .map(|it| match it {
+                    Val::Name(n) => Ok(n.as_ref().to_vec()),
+                    _ => Err(Error("/Filter entry not a name".into())),
+                })
+                .collect::<Result<Vec<_>>>()?,
+            _ => return Err(Error("/Filter malformed".into())),
+        };
+        for name in &filters {
+            if name == b"FlateDecode" || name == b"Fl" {
+                raw = flate_limited(&raw, FUNC_BUDGET)?;
+            } else {
+                return Err(Error(format!(
+                    "mesh filter {:?} unsupported",
+                    String::from_utf8_lossy(name)
+                )));
+            }
+        }
+    }
+    let mut r = BitReader::new(&raw);
+    let vertex_bits = 2 * bpc + comps * bcomp;
+    let mut coords: Vec<(f32, f32)> = Vec::new();
+    let mut colors: Vec<[u8; 3]> = Vec::new();
+    while vertex_bits > 0 && r.bits_left() >= vertex_bits {
+        let x = map_sample(r.read(bpc)?, bpc, decode_at(&decode, 0).0, decode_at(&decode, 0).1);
+        let y = map_sample(r.read(bpc)?, bpc, decode_at(&decode, 2).0, decode_at(&decode, 2).1);
+        coords.push((x as f32, y as f32));
+        let mut c = [0u8; 3];
+        for (k, slot) in c.iter_mut().enumerate().take(comps.min(3)) {
+            let (lo, hi) = decode_at(&decode, 4 + k * 2);
+            let v = map_sample(r.read(bcomp)?, bcomp, lo, hi);
+            *slot = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+        for _ in 3..comps {
+            r.read(bcomp)?; // CMYK cyan..black beyond RGB: dropped
+        }
+        colors.push(c);
+    }
+    Ok(MeshData {
+        verts_per_row: vpr,
+        coords,
+        colors,
     })
 }
 
