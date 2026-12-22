@@ -12,6 +12,7 @@
 
 use super::{render_region, row_bands, FillRule, Point, SubPath};
 use crate::error::{Error, Result};
+use crate::gstate::{ExtGState, BM_NORMAL};
 use crate::lex::{Parser, Val};
 use crate::shade::{ShadeFunc, Shading};
 use crate::xobject::XObject;
@@ -102,6 +103,9 @@ struct GState {
     stroke_cs: u8,
     fill: Color,
     stroke: Color,
+    /// Fill alpha (`ca`) and stroke alpha (`CA`), set by `gs`. 1.0 = opaque.
+    fill_alpha: f64,
+    stroke_alpha: f64,
 }
 
 impl Default for GState {
@@ -124,6 +128,8 @@ impl Default for GState {
                 cs: 0,
                 v: [0.0, 0.0, 0.0, 0.0],
             },
+            fill_alpha: 1.0,
+            stroke_alpha: 1.0,
         }
     }
 }
@@ -197,6 +203,8 @@ pub struct Interp {
     /// The page's resolved Form XObjects. Shared via `Arc` so nested `Do`
     /// recursion reuses them without deep-cloning content per level.
     xobjects: Arc<Vec<XObject>>,
+    /// The page's resolved ExtGState entries (`gs` looks them up by name).
+    gstates: Vec<ExtGState>,
     /// Current Form-XObject `Do` recursion depth (capped, see `XOBJ_DEPTH_CAP`).
     xobj_depth: usize,
     /// First hard failure (unsupported shading): `run` propagates it so the
@@ -218,6 +226,7 @@ impl Interp {
             subs: Vec::new(),
             shadings: Vec::new(),
             xobjects: Arc::new(Vec::new()),
+            gstates: Vec::new(),
             xobj_depth: 0,
             err: None,
         }
@@ -243,6 +252,12 @@ impl Interp {
     /// Attach the page's resolved Form XObjects for recursive `Do` rendering.
     pub fn with_xobjects(mut self, xobjects: Vec<XObject>) -> Self {
         self.xobjects = Arc::new(xobjects);
+        self
+    }
+
+    /// Attach the page's resolved ExtGState entries for the `gs` operator.
+    pub fn with_gstates(mut self, gstates: Vec<ExtGState>) -> Self {
+        self.gstates = gstates;
         self
     }
 
@@ -558,7 +573,8 @@ impl Interp {
             // caller falls back to MuPDF instead of rendering a blank page.
             b"BT" | b"ET" | b"Tf" | b"Td" | b"TD" | b"Tm" | b"T*" | b"Tj" | b"TJ" | b"'"
             | b"\"" | b"BI" | b"ID" | b"EI" | b"BDC" | b"BMC" | b"EMC" | b"BX" | b"EX" | b"MP"
-            | b"DP" | b"gs" => self.unsupported(op),
+            | b"DP" => self.unsupported(op),
+            b"gs" => self.op_gs(args),
             b"Do" => self.op_do(args, out),
             b"sh" => self.op_sh(args, out),
             _ => {}
@@ -574,6 +590,31 @@ impl Interp {
                 "unsupported content feature: {}",
                 String::from_utf8_lossy(op)
             )));
+        }
+    }
+
+    /// `gs`: apply an ExtGState — fill/stroke alpha (`ca`/`CA`). The soft mask
+    /// (`/SMask`) and non-Normal blend modes are not composited yet: they
+    /// hard-error so the caller falls back to MuPDF instead of blending wrong.
+    fn op_gs(&mut self, args: &[Val]) {
+        let Some(Val::Name(name)) = args.first() else {
+            self.unsupported(b"gs");
+            return;
+        };
+        let name: &[u8] = name;
+        let Some(g) = self.gstates.iter().find(|g| g.name.as_slice() == name) else {
+            self.unsupported(b"gs");
+            return;
+        };
+        if g.smask.is_some() || g.bm != BM_NORMAL {
+            self.unsupported(b"gs");
+            return;
+        }
+        if g.fill_alpha_set {
+            self.gs.fill_alpha = g.fill_alpha;
+        }
+        if g.stroke_alpha_set {
+            self.gs.stroke_alpha = g.stroke_alpha;
         }
     }
 
@@ -617,6 +658,7 @@ impl Interp {
             // the top-level interpreter.
             shadings: self.shadings.clone(),
             xobjects: self.xobjects.clone(),
+            gstates: self.gstates.clone(),
             xobj_depth: self.xobj_depth + 1,
             err: None,
         };
@@ -1596,7 +1638,7 @@ impl Interp {
     /// blends into `out` in ONE pass over the clip region. Cebolla's hot path
     /// (a fill under a clip) otherwise pays two full-region passes (apply_clips
     /// then composite).
-    fn composite_clipped(&self, out: &mut Rgb, cov: &[u8], rgb: [u8; 3]) {
+    fn composite_clipped(&self, out: &mut Rgb, cov: &[u8], rgb: [u8; 3], alpha: f64) {
         let (rx0, ry0, rx1, ry1) =
             self.clip_bbox
                 .unwrap_or((0.0, 0.0, self.width as f64, self.height as f64));
@@ -1622,13 +1664,12 @@ impl Interp {
                             Some(m) => ((cov[b_cov + x] as u32 * m[b_cov + x] as u32) / 255) as u8,
                             None => cov[b_cov + x],
                         };
-                        if c == 0 {
+                        // `gs` alpha scales the coverage (1.0 = opaque).
+                        let ci = ((c as f64) * alpha).round().clamp(0.0, 255.0) as u32;
+                        if ci == 0 {
                             continue;
                         }
-                        // Same arithmetic as `Rgb::blend`, inlined so the band
-                        // owns the destination slice.
-                        let iv = (255 - c) as u32;
-                        let ci = c as u32;
+                        let iv = 255 - ci;
                         for ch in 0..3 {
                             let dst = band[b_rgb + x * 3 + ch] as u32;
                             band[b_rgb + x * 3 + ch] =
@@ -1655,7 +1696,8 @@ impl Interp {
                 // masked away, so cebolla's full-page fills stay O(bbox).
                 // Fused clip-AND + blend in one pass (no buffer copy).
                 let raster = render_region(&device, self.width, self.height, rule, self.clip_bbox);
-                self.composite_clipped(out, raster.coverage(), self.gs.fill.rgb());
+                let a = self.gs.fill_alpha;
+                self.composite_clipped(out, raster.coverage(), self.gs.fill.rgb(), a);
             }
             PaintMode::Stroke => {
                 let stroked = self.stroke_polys(&device);
@@ -1668,11 +1710,13 @@ impl Interp {
                 );
                 self.apply_clips(raster.coverage_mut());
                 self.apply_dash_duty(raster.coverage_mut());
-                self.composite(out, raster.coverage(), self.gs.stroke.rgb());
+                let a = self.gs.stroke_alpha;
+                self.composite(out, raster.coverage(), self.gs.stroke.rgb(), a);
             }
             PaintMode::FillStroke(rule) => {
                 let raster = render_region(&device, self.width, self.height, rule, self.clip_bbox);
-                self.composite_clipped(out, raster.coverage(), self.gs.fill.rgb());
+                let af = self.gs.fill_alpha;
+                self.composite_clipped(out, raster.coverage(), self.gs.fill.rgb(), af);
                 let stroked = self.stroke_polys(&device);
                 let mut raster = render_region(
                     &stroked,
@@ -1683,7 +1727,8 @@ impl Interp {
                 );
                 self.apply_clips(raster.coverage_mut());
                 self.apply_dash_duty(raster.coverage_mut());
-                self.composite(out, raster.coverage(), self.gs.stroke.rgb());
+                let ast = self.gs.stroke_alpha;
+                self.composite(out, raster.coverage(), self.gs.stroke.rgb(), ast);
             }
         }
         self.path.clear();
@@ -1799,7 +1844,7 @@ impl Interp {
         }
     }
 
-    fn composite(&self, out: &mut Rgb, cov: &[u8], rgb: [u8; 3]) {
+    fn composite(&self, out: &mut Rgb, cov: &[u8], rgb: [u8; 3], alpha: f64) {
         // `cov` is bounded to the active clip region (render_region), so the
         // blend loop only walks that region — outside it coverage is zero.
         let (x0, y0, x1, y1) = match self.clip_bbox {
@@ -1825,11 +1870,12 @@ impl Interp {
                     let b_rgb = r * sw;
                     for x in x0..x1 {
                         let c = cov[b_cov + x];
-                        if c == 0 {
+                        // `gs` alpha scales the coverage (1.0 = opaque).
+                        let ci = ((c as f64) * alpha).round().clamp(0.0, 255.0) as u32;
+                        if ci == 0 {
                             continue;
                         }
-                        let iv = (255 - c) as u32;
-                        let ci = c as u32;
+                        let iv = 255 - ci;
                         for ch in 0..3 {
                             let dst = band[b_rgb + x * 3 + ch] as u32;
                             band[b_rgb + x * 3 + ch] =
@@ -2286,6 +2332,26 @@ mod tests {
         let img = Interp::with_shadings(20, 20, &[sh]).run(b"/Sh sh").expect("run");
         assert_eq!(img.pixel(5, 5), [255, 0, 0]);
         assert_eq!(img.pixel(15, 15), [255, 255, 255]);
+    }
+
+    #[test]
+    fn gs_fill_alpha_blends_over_white() {
+        // `ca 0.5` fill: black at half alpha over white lands near mid-gray.
+        let g = crate::gstate::ExtGState {
+            name: b"A".to_vec(),
+            fill_alpha: 0.5,
+            fill_alpha_set: true,
+            stroke_alpha: 1.0,
+            stroke_alpha_set: false,
+            bm: crate::gstate::BM_NORMAL,
+            smask: None,
+        };
+        let img = Interp::new(20, 20)
+            .with_gstates(vec![g])
+            .run(b"/A gs 0 0 10 10 re f")
+            .expect("run");
+        let p = img.pixel(5, 5);
+        assert!((p[0] as i32 - 127).abs() <= 1, "got {p:?}");
     }
 
     #[test]

@@ -17,6 +17,7 @@ pub mod content;
 pub mod decompress;
 pub mod error;
 pub mod file;
+pub mod gstate;
 pub mod lex;
 pub mod pages;
 pub mod raster;
@@ -112,6 +113,14 @@ impl Doc {
         let store = self.store();
         let obj = pages::page_obj(&store, idx)?;
         xobject::page_xobjects(&store, obj)
+    }
+
+    /// The page's `/Resources/ExtGState` entries, resolved for the `gs`
+    /// operator (alpha, blend mode, soft mask).
+    pub fn page_gstates(&self, idx: u64) -> Result<Vec<gstate::ExtGState>> {
+        let store = self.store();
+        let obj = pages::page_obj(&store, idx)?;
+        gstate::page_gstates(&store, obj)
     }
 }
 
