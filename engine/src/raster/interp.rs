@@ -598,7 +598,7 @@ impl Interp {
             return;
         }
         // CTM x Matrix (`then` puts its argument on the left, as in `op_sh`).
-        let ctm = Ctm(xo.matrix).then(self.gs.ctm);
+        let ctm = self.gs.ctm.then(Ctm(xo.matrix));
         let mut nested = Interp {
             width: self.width,
             height: self.height,
@@ -668,7 +668,7 @@ impl Interp {
         };
         // Shading space -> user (Matrix) -> device (CTM): Matrix × CTM order
         // via `then` (its argument lands on the left).
-        let m = Ctm(sh.matrix).then(self.gs.ctm);
+        let m = self.gs.ctm.then(Ctm(sh.matrix));
         let Some(inv) = invert_ctm(m) else {
             return; // singular: nothing paintable
         };
@@ -902,7 +902,7 @@ impl Interp {
         let dy = ay1 - ay0;
         let denom = dx * dx + dy * dy;
         // Shading space -> user (Matrix) -> device (CTM), as type 1.
-        let m = Ctm(sh.matrix).then(self.gs.ctm);
+        let m = self.gs.ctm.then(Ctm(sh.matrix));
         let Some(inv) = invert_ctm(m) else {
             return; // singular: nothing paintable
         };
@@ -1055,7 +1055,7 @@ impl Interp {
         // this magnitude, so the epsilon must track them.
         let a_scale = (dx * dx + dy * dy + dr * dr).max(1.0);
         // Shading space -> user (Matrix) -> device (CTM), as axial.
-        let m = Ctm(sh.matrix).then(self.gs.ctm);
+        let m = self.gs.ctm.then(Ctm(sh.matrix));
         let Some(inv) = invert_ctm(m) else {
             return; // singular: nothing paintable
         };
