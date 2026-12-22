@@ -830,10 +830,20 @@ impl Func4 {
                         Op::Exp => un(st, |a| a.exp())?,
                         Op::Ln => un(st, |a| a.ln())?,
                         Op::Log10 => un(st, |a| a.log10())?,
-                        Op::Sin => un(st, |a| a.sin())?,
-                        Op::Cos => un(st, |a| a.cos())?,
-                        Op::Tan => un(st, |a| a.tan())?,
-                        Op::Atan => un(st, |a| a.atan())?,
+                        // PostScript sin/cos/tan take DEGREES (MuPDF does
+                        // sinf(x/FZ_RADIAN)); Rust's are radians.
+                        Op::Sin => un(st, |a| a.to_radians().sin())?,
+                        Op::Cos => un(st, |a| a.to_radians().cos())?,
+                        Op::Tan => un(st, |a| a.to_radians().tan())?,
+                        // PostScript `number1 number2 atan`: atan2 in degrees,
+                        // normalised to [0,360) (MuPDF ps_run PS_OP_ATAN).
+                        Op::Atan => bin(st, |a, b| {
+                            let mut d = a.atan2(b) * 180.0 / std::f64::consts::PI;
+                            if d < 0.0 {
+                                d += 360.0;
+                            }
+                            d
+                        })?,
                         Op::Lt => bin(st, |a, b| (a < b) as usize as f64)?,
                         Op::Gt => bin(st, |a, b| (a > b) as usize as f64)?,
                         Op::Le => bin(st, |a, b| (a <= b) as usize as f64)?,
@@ -1057,6 +1067,27 @@ mod tests {
         assert_eq!(ev("0 { 1 {7} {8} ifelse } {9} ifelse", &[]), vec![9.0]);
         // Condition left on the stack must be popped (no pollution).
         assert_eq!(evn("5 0 {1} if", &[], 1), vec![5.0]);
+    }
+
+    #[test]
+    fn atan_is_atan2_degrees() {
+        // `number1 number2 atan` = atan2(number1, number2) in degrees [0,360).
+        assert!((ev("1 1 atan", &[])[0] - 45.0).abs() < 1e-9);
+        assert!((ev("1 -1 atan", &[])[0] - 135.0).abs() < 1e-9);
+        // atan2(-1,-1) = -135 -> normalised to 225.
+        assert!((ev("-1 -1 atan", &[])[0] - 225.0).abs() < 1e-9);
+        // 0 1 atan -> atan2(0,1) = 0.
+        assert!((ev("0 1 atan", &[])[0] - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn trig_is_degrees() {
+        // PostScript sin/cos/tan take degrees, not radians.
+        assert!((ev("90 sin", &[])[0] - 1.0).abs() < 1e-9);
+        assert!(ev("0 sin", &[])[0].abs() < 1e-9);
+        assert!((ev("30 sin", &[])[0] - 0.5).abs() < 1e-9);
+        assert!((ev("180 cos", &[])[0] + 1.0).abs() < 1e-9);
+        assert!((ev("45 tan", &[])[0] - 1.0).abs() < 1e-9);
     }
 
     #[test]
