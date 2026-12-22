@@ -1530,7 +1530,8 @@ impl Interp {
     /// quads are independent: chunked across threads for big paths.
     fn stroke_polys(&self, device: &[SubPath]) -> Vec<SubPath> {
         use rayon::prelude::*;
-        let lw = (self.gs.line_width * self.gs.ctm.scale()) / 2.0;
+        let scale = self.gs.ctm.scale();
+        let lw = (self.gs.line_width * scale) / 2.0;
         let quads = |a: Point, b: Point| {
             let dx = b.x - a.x;
             let dy = b.y - a.y;
@@ -1563,6 +1564,49 @@ impl Interp {
                 },
             ]))
         };
+        // Coarse dash (period >= 1 device px): split each segment into the
+        // pattern's on-intervals, continuous along the path and offset by the
+        // phase. Dash lengths are user-space; scale to device to match the
+        // device-space segment lengths. Sub-pixel patterns never reach here
+        // (apply_dash_duty handles them).
+        let dash: &[f64] = &self.gs.dash;
+        let period: f64 = dash.iter().sum();
+        if !dash.is_empty() && period.is_finite() && period > 0.0 && period * scale >= 1.0 {
+            let dscale: Vec<f64> = dash.iter().map(|x| x * scale).collect();
+            let phase = self.gs.dash_phase * scale;
+            let mut polys = Vec::new();
+            let mut dist = 0.0f64;
+            for sub in device {
+                for w in sub.pts.windows(2) {
+                    let (a, b) = (w[0], w[1]);
+                    let dx = b.x - a.x;
+                    let dy = b.y - a.y;
+                    let seg = (dx * dx + dy * dy).sqrt();
+                    if seg < f64::MIN_POSITIVE {
+                        continue;
+                    }
+                    for (fa, fb) in dash_on_fracts(dist, seg, &dscale, phase) {
+                        if fb <= fa {
+                            continue;
+                        }
+                        if let Some(q) = quads(
+                            Point {
+                                x: a.x + dx * fa,
+                                y: a.y + dy * fa,
+                            },
+                            Point {
+                                x: a.x + dx * fb,
+                                y: a.y + dy * fb,
+                            },
+                        ) {
+                            polys.push(q);
+                        }
+                    }
+                    dist += seg;
+                }
+            }
+            return polys;
+        }
         // Segment quads are independent: rayon's persistent pool for big
         // paths. map+flatten (order-preserving) keeps the polygon order — and
         // therefore the rendered output — deterministic.
@@ -1631,6 +1675,67 @@ impl Interp {
             }),
         );
     }
+}
+
+/// On-intervals of a dash pattern overlapping a path segment, as fractions
+/// [fa, fb] of the segment length, in path order. `d0` is the segment's start
+/// distance along the path, `len` its length, `dash` the alternating on/off
+/// lengths (device space), `phase` the offset into the pattern. A point at
+/// path-distance d is on iff (d + phase) mod period lands in an on-interval.
+fn dash_on_fracts(d0: f64, len: f64, dash: &[f64], phase: f64) -> Vec<(f64, f64)> {
+    if len <= 0.0 {
+        return Vec::new();
+    }
+    let period: f64 = dash.iter().sum();
+    if !period.is_finite() || period <= 0.0 {
+        return vec![(0.0, 1.0)];
+    }
+    // On-intervals within one period, in pattern-distance [0, period).
+    let mut on = Vec::new();
+    let mut pos = 0.0f64;
+    let mut i = 0;
+    while i < dash.len() {
+        let o = dash[i];
+        if o > 0.0 {
+            on.push((pos, pos + o));
+        }
+        pos += o;
+        if i + 1 < dash.len() {
+            pos += dash[i + 1];
+        }
+        i += 2;
+    }
+    if on.is_empty() {
+        return Vec::new();
+    }
+    let u0 = d0 + phase;
+    let u1 = d0 + len + phase;
+    let mut out = Vec::new();
+    let n0 = (u0 / period).floor() as i64;
+    let n1 = (u1 / period).ceil() as i64;
+    // Safety bound: a pathological pattern (tiny period, huge span) must not
+    // spin forever; normal coarse dashes are far below this.
+    let limit = ((n1 - n0).max(0) as usize).saturating_mul(on.len()) + 8;
+    let mut guard = 0usize;
+    for n in n0..=n1 {
+        if guard > limit {
+            break;
+        }
+        let base = n as f64 * period;
+        for &(s, e) in &on {
+            guard += 1;
+            let a = (base + s).max(u0);
+            let b = (base + e).min(u1);
+            if b > a {
+                let fa = ((a - phase - d0) / len).clamp(0.0, 1.0);
+                let fb = ((b - phase - d0) / len).clamp(0.0, 1.0);
+                if fb > fa {
+                    out.push((fa, fb));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Inverse of a 2x3 CTM (None when singular).
@@ -1798,6 +1903,30 @@ mod tests {
     }
 
     #[test]
+    fn dash_on_fracts_splits_pattern() {
+        // [3 on, 2 off] period 5, phase 0: on at [0,3) and [5,8) within a
+        // 10-long segment -> fracts [0,0.3] and [0.5,0.8].
+        let r = dash_on_fracts(0.0, 10.0, &[3.0, 2.0], 0.0);
+        assert_eq!(r.len(), 2);
+        assert!((r[0].0 - 0.0).abs() < 1e-9 && (r[0].1 - 0.3).abs() < 1e-9);
+        assert!((r[1].0 - 0.5).abs() < 1e-9 && (r[1].1 - 0.8).abs() < 1e-9);
+        // Phase 3 shifts the pattern: the segment now catches the [5,8) on of
+        // the next cycle -> d [2,5) -> fracts [0.4,1.0].
+        let r2 = dash_on_fracts(0.0, 5.0, &[3.0, 2.0], 3.0);
+        assert_eq!(r2.len(), 1);
+        assert!((r2[0].0 - 0.4).abs() < 1e-9 && (r2[0].1 - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn coarse_dash_reduces_coverage() {
+        let solid = run("0 G 1 w 0 10 m 40 10 l S", 44, 20);
+        let dashed = run("0 G 1 w [4 4] 0 d 0 10 m 40 10 l S", 44, 20);
+        let count = |img: &Rgb| img.data.iter().filter(|&&b| b < 100).count();
+        let (s, d) = (count(&solid), count(&dashed));
+        assert!(s > 0 && d > 0 && d < s, "solid={s} dashed={d}");
+    }
+
+    #[test]
     fn fill_rect_rgb() {
         let img = run("1 0 0 rg 0 0 10 10 re f", 20, 20);
         assert_eq!(img.pixel(5, 5), [255, 0, 0]);
@@ -1909,11 +2038,14 @@ mod tests {
     }
 
     #[test]
-    fn coarse_dash_stays_solid_v1() {
-        // Period 4 px >= 1 px: v1 paints solid (dash subdivision is a later
-        // increment) — the pixel under the line is fully red.
+    fn coarse_dash_renders_gaps() {
+        // Period 4 px >= 1 px: the stroke is split into the pattern's
+        // on-intervals. Dash [2 2]: on at path-distance [0,2), [4,6), ...;
+        // off at [2,4), ... The line runs y=5.5, x 0..20, width 1, and pixel
+        // centres land at half-integers.
         let img = run("1 0 0 RG [2 2] 0 d 1 w 0 5.5 m 20 5.5 l S", 20, 10);
-        assert_eq!(img.pixel(10, 5), [255, 0, 0]);
+        assert_eq!(img.pixel(1, 5), [255, 0, 0]); // x=1.5 inside on [0,2)
+        assert_eq!(img.pixel(3, 5), [255, 255, 255]); // x=3.5 inside off [2,4)
     }
 
     fn sh_test_shading(prog: &str, domain: &[f64], extend: [bool; 2]) -> crate::shade::Shading {
