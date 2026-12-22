@@ -139,17 +139,17 @@ now) and device sizes over `MAX_ENGINE_RENDER_PX`.
 
 Engine subsystems landed with this phase (v1 scope):
 
-- **H (duty cycle)**: `apply_dash_duty` — when the dash period is finer than
-  one device pixel, stroke coverage is scaled by the painted fraction of the
-  pattern (`on/period`, phase ignored). This is what makes `guiones` render
-  its average line tone instead of solid lines. Coarse dashes stay solid
-  (subdivision is a later increment). Fixed on the way: `Ctm::scale()` divided
+- **H (dash)**: sub-pixel dash period → `apply_dash_duty` scales stroke
+  coverage by the painted fraction (`on/period`); this is what makes `guiones`
+  render its average line tone. Coarse periods (>= 1 device px) split the
+  stroke into the pattern's on-intervals (`dash_on_fracts`), continuous along
+  the path and offset by the phase. Fixed on the way: `Ctm::scale()` divided
   by 4 instead of 2 — identity estimated 0.707, drawing strokes √2 thin.
 - **K (clips)**: accumulated single coverage mask intersected bbox-limited
   (`push_clip`/`zero_between`), with `q`/`Q` snapshots — `cebolla`'s 100k
   clips are linear in the number of clips instead of re-rendering every clip
   path per paint.
 
-Known v1 gaps (fall back to MuPDF via the scan above): shadings, text,
-inline images, XObjects, transparency groups, `/Rotate`, multi-filter chains,
-dash phase.
+Known v1 gaps (fall back to MuPDF via the scan above): shadings type 5
+(mesh), text, inline images, XObjects, transparency groups, `/Rotate`,
+multi-filter chains.
