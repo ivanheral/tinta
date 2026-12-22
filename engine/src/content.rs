@@ -6,10 +6,10 @@ use crate::error::{Error, Result};
 use crate::lex::Val;
 use crate::store::Store;
 
-/// Decompressed-content budget per page. Content streams are small; the cap
-/// guards malformed/zip-bomb files (the arena's biggest fractal contents are
-/// ~10 KiB each — far below this).
-const CONTENT_BUDGET: usize = 256 * 1024 * 1024;
+/// Decompressed-content budget per page. Most content streams are tiny; the
+/// cap guards malformed/zip-bomb files. Raised to fit legitimately huge pages
+/// (the arena's abismo carries ~414 MB of content on one 381 km page).
+const CONTENT_BUDGET: usize = 512 * 1024 * 1024;
 
 /// Decode one content stream object through its `/Filter` chain (identity,
 /// Flate, ASCII85/Hex/RunLength, chains). Anything the engine does not
