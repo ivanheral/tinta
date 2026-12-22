@@ -1,6 +1,6 @@
 //! Page shading resolution: `/Resources/Shading` entries resolved against
-//! the store and compiled. Only shading type 1 (function-based) with a
-//! type-4 function is supported for now; anything else is an error, and the
+//! the store and compiled. Types 1 (function-based, type-4 function), 2
+//! (axial) and 3 (radial) are supported; anything else is an error, and the
 //! caller falls back to MuPDF.
 //!
 //! Everything returned is owned — no borrow of the store escapes — so the
@@ -62,7 +62,9 @@ pub struct Shading {
     /// Color components implied by `/ColorSpace` (DeviceGray 1, DeviceRGB
     /// 3, DeviceCMYK 4).
     pub comps: usize,
-    /// `/Domain` (type 1, pairs), for input clamping.
+    /// `/Domain`: type 1 — four numbers (input pairs, default `[0 1 0 1]`);
+    /// types 2/3 — two numbers `[t0 t1]` (default `[0 1]`) mapping the
+    /// geometric parameter to the function input.
     pub domain: Vec<f64>,
     /// `/Coords` (type 2: 4 numbers — axis endpoints; type 3: 6 numbers —
     /// inner/outer circle centers+radii). Empty for type 1.
@@ -203,7 +205,21 @@ fn shading_from_dict(store: &Store, name: Vec<u8>, v: &Val) -> Result<Shading> {
             ))
         }
     };
-    let domain = dict_num_array(d, b"Domain", 4)?;
+    let domain = match stype {
+        // Type 1: four numbers (two input pairs). Types 2/3: two numbers
+        // [t0 t1] mapping the geometric parameter to the function input
+        // (default [0 1]); anything else carries no /Domain.
+        1 => dict_num_array(d, b"Domain", 4)?,
+        2 | 3 => {
+            let arr = dict_num_array(d, b"Domain", 2)?;
+            if arr.is_empty() {
+                vec![0.0, 1.0]
+            } else {
+                arr
+            }
+        }
+        _ => Vec::new(),
+    };
     // /Coords: type 2 (axial) takes 4 numbers, type 3 (radial) 6; required.
     let coords = match stype {
         2 => dict_num_array(d, b"Coords", 4)?,
@@ -212,6 +228,10 @@ fn shading_from_dict(store: &Store, name: Vec<u8>, v: &Val) -> Result<Shading> {
     };
     if (stype == 2 && coords.len() != 4) || (stype == 3 && coords.len() != 6) {
         return Err(Error(format!("shading type {stype} requires /Coords")));
+    }
+    // SH34: radial radii shall be >= 0 (negative radii are malformed).
+    if stype == 3 && (coords[2] < 0.0 || coords[5] < 0.0) {
+        return Err(Error("radial shading radius must be >= 0".into()));
     }
     let matrix = {
         let m = dict_num_array(d, b"Matrix", 6)?;
