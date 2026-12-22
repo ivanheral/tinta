@@ -122,6 +122,14 @@ impl Doc {
         let obj = pages::page_obj(&store, idx)?;
         gstate::page_gstates(&store, obj)
     }
+
+    /// Resolve a single object as a Form XObject (decoded content plus
+    /// `/Matrix`/`/BBox`), for soft-mask `/G` sources referenced by object
+    /// number. `None` when the object is absent or not a `/Form` stream.
+    pub fn resolve_form(&self, obj: u32) -> Result<Option<xobject::XObject>> {
+        let store = self.store();
+        xobject::resolve_form(&store, obj)
+    }
 }
 
 /// Convenience: open + page count in one call, mapping errors to a string.

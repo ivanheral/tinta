@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 use crate::lex::{Dict, Val};
 use crate::pages::inherit;
 use crate::store::Store;
+use crate::xobject::XObject;
 
 /// Blend-mode ids. `0` is Normal (source-over), the only mode the v1
 /// compositor paints exactly; the rest are stored so a caller can detect an
@@ -74,11 +75,13 @@ pub fn blend_supported(bm: u8) -> bool {
 }
 
 /// A soft mask (`/SMask`): the `/G` source object number plus the `/S` type
-/// (0 = Luminosity, 1 = Alpha). The mask itself is rendered separately.
+/// (0 = Luminosity, 1 = Alpha). `form` is the resolved `/G` source when it is
+/// a renderable Form XObject; the interpreter rasterises it into the mask.
 #[derive(Clone, Debug)]
 pub struct SoftMask {
     pub g: u32,
     pub s: u8,
+    pub form: Option<XObject>,
 }
 
 /// One resolved `/ExtGState` entry.
@@ -121,7 +124,7 @@ fn gstate_from_dict(name: Vec<u8>, d: &Dict) -> ExtGState {
             Some(Val::Name(n)) if n.as_ref() == b"Alpha" => 1,
             _ => 0, // Luminosity (default)
         };
-        Some(SoftMask { g, s })
+        Some(SoftMask { g, s, form: None })
     });
     ExtGState {
         name,
@@ -159,7 +162,12 @@ pub fn page_gstates(store: &Store, page_obj: u32) -> Result<Vec<ExtGState>> {
         let Some(d) = obj.as_dict() else {
             return Err(Error("ExtGState entry is not a dict".into()));
         };
-        out.push(gstate_from_dict(name.as_ref().to_vec(), d));
+        let mut es = gstate_from_dict(name.as_ref().to_vec(), d);
+        // Resolve the /SMask /G source now (it is an object reference, not a name).
+        if let Some(sm) = es.smask.as_mut() {
+            sm.form = crate::xobject::resolve_form(store, sm.g).ok().flatten();
+        }
+        out.push(es);
     }
     Ok(out)
 }

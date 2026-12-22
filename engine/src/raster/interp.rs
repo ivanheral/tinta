@@ -108,6 +108,9 @@ struct GState {
     stroke_alpha: f64,
     /// Blend mode id (see `gstate::BM_*`), set by `gs`. 0 = Normal.
     blend: u8,
+    /// Rendered soft-mask luminosity (page-sized w*h), set by `gs` when the
+    /// ExtGState carries a `/SMask`. None = no soft mask.
+    smask: Option<Arc<[u8]>>,
 }
 
 impl Default for GState {
@@ -133,6 +136,7 @@ impl Default for GState {
             fill_alpha: 1.0,
             stroke_alpha: 1.0,
             blend: BM_NORMAL,
+            smask: None,
         }
     }
 }
@@ -187,6 +191,9 @@ pub struct Interp {
     width: u32,
     height: u32,
     gs: GState,
+    /// Page base user→device CTM, for soft-mask rendering (independent of the
+    /// content CTM at the `gs` point).
+    base_ctm: Ctm,
     stack: Vec<GState>,
     /// Accumulated clip coverage: the intersection of every active `W`
     /// (subsystem K, v1 — one full-page mask instead of re-rendering each
@@ -221,6 +228,7 @@ impl Interp {
             width,
             height,
             gs: GState::default(),
+            base_ctm: Ctm::ID,
             stack: Vec::new(),
             clip_mask: None,
             clip_bbox: None,
@@ -249,6 +257,7 @@ impl Interp {
     pub fn with_initial_ctm(width: u32, height: u32, shadings: &[Shading], ctm: [f64; 6]) -> Self {
         let mut s = Self::with_shadings(width, height, shadings);
         s.gs.ctm = Ctm(ctm);
+        s.base_ctm = Ctm(ctm);
         s
     }
 
@@ -609,12 +618,25 @@ impl Interp {
             self.unsupported(b"gs");
             return;
         };
-        // Soft masks are not composited yet: hard-error so the caller falls
-        // back to MuPDF.
-        if g.smask.is_some() {
+        // Soft mask: rasterise the /G source into a luminosity mask. A /G that
+        // is not a renderable Form falls back to MuPDF.
+        let mut smask_fallback = false;
+        let new_smask = if let Some(sm) = g.smask.as_ref() {
+            match sm.form.as_ref() {
+                Some(xo) => Some(Arc::from(self.render_smask(xo, sm.s))),
+                None => {
+                    smask_fallback = true;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if smask_fallback {
             self.unsupported(b"gs");
             return;
         }
+        self.gs.smask = new_smask;
         // SoftLight lacks an implementation: hard-error (MuPDF fallback).
         if !crate::gstate::blend_supported(g.bm) {
             self.unsupported(b"gs");
@@ -627,6 +649,52 @@ impl Interp {
             self.gs.stroke_alpha = g.stroke_alpha;
         }
         self.gs.blend = g.bm;
+    }
+
+    /// Rasterise a soft-mask `/G` source into a page-sized luminosity mask.
+    /// `/S` 0 = Luminosity (the mask is the source's luminance); 1 = Alpha (a
+    /// Form has no alpha channel, so the mask is fully opaque).
+    fn render_smask(&self, xo: &XObject, s: u8) -> Vec<u8> {
+        let ctm = self.base_ctm.then(Ctm(xo.matrix));
+        let mut nested = Interp {
+            width: self.width,
+            height: self.height,
+            gs: GState {
+                ctm,
+                ..GState::default()
+            },
+            base_ctm: self.base_ctm,
+            stack: Vec::new(),
+            clip_mask: None,
+            clip_bbox: None,
+            clip_stack: Vec::new(),
+            path: Vec::new(),
+            subs: Vec::new(),
+            shadings: self.shadings.clone(),
+            xobjects: self.xobjects.clone(),
+            gstates: self.gstates.clone(),
+            xobj_depth: 0,
+            err: None,
+        };
+        let n = (self.width as usize) * (self.height as usize);
+        let mut buf = Rgb::new(self.width, self.height);
+        if nested.run_into(&xo.content, &mut buf).is_err() {
+            return vec![0u8; n]; // mask render failed: fully transparent
+        }
+        let mut mask = vec![0u8; n];
+        if s == 1 {
+            for v in mask.iter_mut() {
+                *v = 255;
+            }
+        } else {
+            for i in 0..n {
+                let r = buf.data[i * 3] as f64;
+                let g = buf.data[i * 3 + 1] as f64;
+                let b = buf.data[i * 3 + 2] as f64;
+                mask[i] = (0.30 * r + 0.59 * g + 0.11 * b).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        mask
     }
 
     /// `Do`: paint a resolved Form XObject by recursing into its content with
@@ -658,6 +726,7 @@ impl Interp {
                 ctm,
                 ..self.gs.clone()
             },
+            base_ctm: self.base_ctm,
             stack: Vec::new(),
             clip_mask: self.clip_mask.clone(),
             clip_bbox: self.clip_bbox,
@@ -1658,6 +1727,7 @@ impl Interp {
         let x1 = (rx1 as usize).min(self.width as usize);
         let y1 = (ry1 as usize).min(self.height as usize);
         let mask = self.clip_mask.as_ref();
+        let smask = self.gs.smask.as_ref();
         let w = self.width as usize;
         let sw = 3 * w; // RGB stride of `out.data`
         row_bands(
@@ -1671,9 +1741,13 @@ impl Interp {
                     let b_cov = (row0 + r) * w;
                     let b_rgb = r * sw;
                     for x in x0..x1 {
-                        let c = match mask {
+                        let c0 = match mask {
                             Some(m) => ((cov[b_cov + x] as u32 * m[b_cov + x] as u32) / 255) as u8,
                             None => cov[b_cov + x],
+                        };
+                        let c = match smask {
+                            Some(sm) => ((c0 as u32 * sm[b_cov + x] as u32) / 255) as u8,
+                            None => c0,
                         };
                         // `gs` alpha scales the coverage (1.0 = opaque).
                         let ci = ((c as f64) * alpha).round().clamp(0.0, 255.0) as u32;
@@ -1893,6 +1967,7 @@ impl Interp {
             None => (0, 0, self.width as usize, self.height as usize),
         };
         let w = self.width as usize;
+        let smask = self.gs.smask.as_ref();
         let sw = 3 * w;
         row_bands(
             &mut out.data,
@@ -1905,7 +1980,11 @@ impl Interp {
                     let b_cov = (row0 + r) * w;
                     let b_rgb = r * sw;
                     for x in x0..x1 {
-                        let c = cov[b_cov + x];
+                        let c0 = cov[b_cov + x];
+                        let c = match smask {
+                            Some(sm) => ((c0 as u32 * sm[b_cov + x] as u32) / 255) as u8,
+                            None => c0,
+                        };
                         // `gs` alpha scales the coverage (1.0 = opaque).
                         let ci = ((c as f64) * alpha).round().clamp(0.0, 255.0) as u32;
                         if ci == 0 {

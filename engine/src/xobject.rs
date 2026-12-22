@@ -102,3 +102,38 @@ pub fn page_xobjects(store: &Store, page_obj: u32) -> Result<Vec<XObject>> {
     }
     Ok(out)
 }
+
+/// Resolve a single object as a Form XObject (decoded content plus `/Matrix`
+/// and `/BBox`), regardless of `/Group`. Used for soft-mask `/G` sources,
+/// which are referenced by object number rather than by a `/Resources/XObject`
+/// name. Returns `None` when the object is absent or not a `/Form` stream.
+pub fn resolve_form(store: &Store, obj: u32) -> Result<Option<XObject>> {
+    let Some(o) = store.get(obj)? else {
+        return Ok(None);
+    };
+    let (sdict, _, _, data) = match o.as_stream() {
+        Some(s) => s,
+        None => return Ok(None),
+    };
+    match sdict.get(b"Subtype") {
+        Some(Val::Name(n)) if n.as_ref() == b"Form" => {}
+        _ => return Ok(None),
+    }
+    let bbox = {
+        let b = num_array(sdict, b"BBox", 4)?
+            .ok_or_else(|| Error("/BBox missing on Form XObject".to_string()))?;
+        [b[0], b[1], b[2], b[3]]
+    };
+    let matrix = match num_array(sdict, b"Matrix", 6)? {
+        Some(m) => [m[0], m[1], m[2], m[3], m[4], m[5]],
+        None => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+    };
+    let (filters, parms) = decompress::filter_chain(sdict);
+    let content = decompress::apply_chain(data, &filters, &parms, STREAM_BUDGET)?;
+    Ok(Some(XObject {
+        name: Vec::new(),
+        content,
+        bbox,
+        matrix,
+    }))
+}
