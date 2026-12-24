@@ -126,6 +126,46 @@ pub(crate) fn row_bands<T: Send>(
         .for_each(|(i, part)| f(y0 + i * band, part));
 }
 
+/// Like `row_bands`, over TWO parallel buffers with their own row strides
+/// (color stride `w1`, e.g. 3*width for RGB; alpha stride `w2` = width):
+/// the same band split, the closure receives both bands of one row range.
+/// Used by the isolated-transparency-group paint paths, where every
+/// composite step must update the alpha channel alongside the color.
+#[allow(clippy::type_complexity)]
+pub(crate) fn row_bands2<T: Send>(
+    data: &mut [T],
+    data2: &mut [T],
+    y0: usize,
+    y1: usize,
+    w1: usize,
+    w2: usize,
+    f: &(dyn Fn(usize, &mut [T], &mut [T]) + Sync),
+) {
+    use rayon::prelude::*;
+    let rows = y1.saturating_sub(y0);
+    if rows == 0 || w1 == 0 || w2 == 0 {
+        return;
+    }
+    let par = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let threads = par.min(rows / PAR_ROWS_PER_THREAD);
+    if threads < 2 {
+        f(
+            y0,
+            &mut data[y0 * w1..y1 * w1],
+            &mut data2[y0 * w2..y1 * w2],
+        );
+        return;
+    }
+    let band = rows.div_ceil(threads);
+    data[y0 * w1..y1 * w1]
+        .par_chunks_mut(band * w1)
+        .zip(data2[y0 * w2..y1 * w2].par_chunks_mut(band * w2))
+        .enumerate()
+        .for_each(|(i, (p1, p2))| f(y0 + i * band, p1, p2));
+}
+
 /// Sweep scanlines `[ra, rb)` against `edges` (sorted by `ymin`) and
 /// quantize each row's coverage into `band` (`(rb - ra) * width` bytes).
 /// A row's result depends only on the edges straddling its sample line, so

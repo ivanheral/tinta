@@ -10,7 +10,8 @@
 //! Everything stays tolerant: malformed content is skipped, never fatal
 //! (PDF viewers must degrade, not crash).
 
-use super::{render_region, row_bands, FillRule, Point, SubPath};
+use super::func::Func4;
+use super::{render_region, row_bands, row_bands2, FillRule, Point, SubPath};
 use crate::error::{Error, Result};
 use crate::gstate::{ExtGState, BM_NORMAL};
 use crate::lex::{Parser, Val};
@@ -377,20 +378,22 @@ impl Interp {
     /// malformed operators are skipped.
     pub fn run(&mut self, content: &[u8]) -> Result<Rgb> {
         let mut out = Rgb::new(self.width, self.height);
-        self.run_into(content, &mut out)?;
+        self.run_into(content, &mut out, None)?;
         Ok(out)
     }
 
     /// Interpret `content` painting directly into the caller's framebuffer
     /// `out`. Nested `Do` recursion reuses this so a Form XObject paints into
     /// the page buffer in device space — no intermediate buffer, no blit.
-    fn run_into(&mut self, content: &[u8], out: &mut Rgb) -> Result<()> {
+    /// `ga` is the isolated-group alpha band when rendering a transparency
+    /// group (page rendering: `None`).
+    fn run_into(&mut self, content: &[u8], out: &mut Rgb, mut ga: Option<&mut [u8]>) -> Result<()> {
         let mut parser = Parser::new(content);
         let mut args: Vec<Val<'_>> = Vec::new();
         while let Some(v) = parser.next_val() {
             match v {
                 Val::Op(op) => {
-                    self.dispatch(&op, &args, out);
+                    self.dispatch(&op, &args, out, ga.as_deref_mut());
                     args.clear();
                     if self.err.is_some() {
                         break; // hard failure: stop parsing, fall back to MuPDF
@@ -420,7 +423,7 @@ impl Interp {
         Some(out)
     }
 
-    fn dispatch(&mut self, op: &[u8], args: &[Val], out: &mut Rgb) {
+    fn dispatch(&mut self, op: &[u8], args: &[Val], out: &mut Rgb, ga: Option<&mut [u8]>) {
         match op {
             b"m" => {
                 if let (Some(x), Some(y)) = (self.num(args, 0), self.num(args, 1)) {
@@ -502,25 +505,25 @@ impl Interp {
                 self.path.clear();
                 self.subs.clear();
             }
-            b"f" | b"F" => self.paint(out, PaintMode::Fill(FillRule::Nonzero)),
-            b"f*" => self.paint(out, PaintMode::Fill(FillRule::EvenOdd)),
-            b"S" => self.paint(out, PaintMode::Stroke),
+            b"f" | b"F" => self.paint(out, ga, PaintMode::Fill(FillRule::Nonzero)),
+            b"f*" => self.paint(out, ga, PaintMode::Fill(FillRule::EvenOdd)),
+            b"S" => self.paint(out, ga, PaintMode::Stroke),
             b"s" => {
                 // Close every subpath, then stroke.
                 self.flush_sub();
                 self.close_subpaths();
-                self.paint(out, PaintMode::Stroke);
+                self.paint(out, ga, PaintMode::Stroke);
             }
             b"B" | b"b" => {
                 // Close every subpath, then fill and stroke.
                 self.flush_sub();
                 self.close_subpaths();
-                self.paint(out, PaintMode::FillStroke(FillRule::Nonzero));
+                self.paint(out, ga, PaintMode::FillStroke(FillRule::Nonzero));
             }
             b"B*" | b"b*" => {
                 self.flush_sub();
                 self.close_subpaths();
-                self.paint(out, PaintMode::FillStroke(FillRule::EvenOdd));
+                self.paint(out, ga, PaintMode::FillStroke(FillRule::EvenOdd));
             }
             b"q" => {
                 // Save (share) the current state — clip included — restored
@@ -688,8 +691,8 @@ impl Interp {
             b"BT" | b"ET" | b"Tf" | b"Td" | b"TD" | b"Tm" | b"T*" | b"Tj" | b"TJ" | b"'"
             | b"\"" | b"BI" | b"ID" | b"EI" => self.unsupported(op),
             b"gs" => self.op_gs(args),
-            b"Do" => self.op_do(args, out),
-            b"sh" => self.op_sh(args, out),
+            b"Do" => self.op_do(args, out, ga),
+            b"sh" => self.op_sh(args, out, ga),
             _ => {}
         }
     }
@@ -756,7 +759,12 @@ impl Interp {
     /// `/S` 0 = Luminosity (the mask is the source's luminance); 1 = Alpha (a
     /// Form has no alpha channel, so the mask is fully opaque).
     fn render_smask(&self, xo: &XObject, s: u8) -> Vec<u8> {
-        let ctm = self.base_ctm.then(Ctm(xo.matrix));
+        // The mask source Form renders in the CURRENT user space — the CTM
+        // active when the `gs` is applied — composed with its /Matrix (the
+        // same `CTM x Matrix` order as `Do`). Using `base_ctm` here misplaced
+        // the mask whenever the `gs` is set inside a transformed context (the
+        // fractal's /SMask lives inside a scaled transparency group).
+        let ctm = self.gs.ctm.then(Ctm(xo.matrix));
         let mut nested = Interp {
             width: self.width,
             height: self.height,
@@ -782,7 +790,7 @@ impl Interp {
         };
         let n = (self.width as usize) * (self.height as usize);
         let mut buf = Rgb::new(self.width, self.height);
-        if nested.run_into(&xo.content, &mut buf).is_err() {
+        if nested.run_into(&xo.content, &mut buf, None).is_err() {
             return vec![0u8; n]; // mask render failed: fully transparent
         }
         let mut mask = vec![0u8; n];
@@ -804,11 +812,16 @@ impl Interp {
     /// `Do`: paint a resolved Form XObject by recursing into its content with
     /// a nested interpreter that shares this framebuffer. XObject space maps
     /// to user space via its `/Matrix` and to device via the current CTM (the
-    /// same `CTM x Matrix` composition as `sh`). Image XObjects paint through
-    /// `paint_image` (streamed from file); transparency groups and unknown
-    /// names are absent from `xobjects`, so they error and the caller falls
-    /// back to MuPDF — never a blank paint.
-    fn op_do(&mut self, args: &[Val], out: &mut Rgb) {
+    /// same `CTM x Matrix` composition as `sh`). A form with `/Group /I true`
+    /// is an ISOLATED transparency group: its content renders into a fresh
+    /// transparent buffer (fresh graphics state — the caller's `ca`/`BM`/
+    /// /SMask apply at the group composite step, not inside), and the group
+    /// composites over the parent with ISO 32000-1 §11.3.6. Image XObjects
+    /// paint through `paint_image` (streamed from file); unknown names are
+    /// absent from `xobjects`, so they error and the caller falls back to
+    /// MuPDF — never a blank paint.
+    #[allow(clippy::too_many_arguments)]
+    fn op_do(&mut self, args: &[Val], out: &mut Rgb, ga: Option<&mut [u8]>) {
         let Some(Val::Name(name)) = args.first() else {
             self.unsupported(b"Do");
             return;
@@ -823,7 +836,7 @@ impl Interp {
                 .find(|i| i.name.as_slice() == name)
                 .cloned()
             {
-                if let Err(e) = self.paint_image(&img, out) {
+                if let Err(e) = self.paint_image(&img, out, ga) {
                     if self.err.is_none() {
                         self.err = Some(e);
                     }
@@ -839,6 +852,96 @@ impl Interp {
         }
         // CTM x Matrix (`then` puts its argument on the left, as in `op_sh`).
         let ctm = self.gs.ctm.then(Ctm(xo.matrix));
+        if xo.isolated {
+            // Isolated transparency group: fresh buffer (transparent black),
+            // fresh graphics state (only the composed CTM carries over), the
+            // form's OWN resources. The caller's clip applies inside the
+            // group (paints are masked while the group renders).
+            let n = (self.width as usize) * (self.height as usize);
+            let mut gbuf = Rgb::new(self.width, self.height);
+            let mut galpha = vec![0u8; n];
+            let mut nested = Interp {
+                width: self.width,
+                height: self.height,
+                gs: GState {
+                    ctm,
+                    ..GState::default()
+                },
+                base_ctm: self.base_ctm,
+                stack: Vec::new(),
+                clip_mask: self.clip_mask.clone(),
+                clip_bbox: self.clip_bbox,
+                clip_stack: Vec::new(),
+                path: Vec::new(),
+                subs: Vec::new(),
+                shadings: xo.shadings.clone(),
+                xobjects: Arc::new(xo.xobjects.clone()),
+                images: Arc::new(xo.images.clone()),
+                image_path: self.image_path.clone(),
+                gstates: xo.gstates.clone(),
+                xobj_depth: self.xobj_depth + 1,
+                err: None,
+            };
+            if let Err(e) = nested.run_into(&xo.content, &mut gbuf, Some(&mut galpha)) {
+                if self.err.is_none() {
+                    self.err = Some(e);
+                }
+                return;
+            }
+            // Composite the group over the parent: source coverage = group
+            // alpha × `ca` × /SMask; source color unpremultiplied (stored
+            // premultiplied on black); the caller's /BM applies.
+            let blend = self.gs.blend;
+            let separable = crate::gstate::blend_separable(blend);
+            let ca = self.gs.fill_alpha;
+            let smask = self.gs.smask.as_deref();
+            let w = self.width as usize;
+            let h = self.height as usize;
+            let sw = 3 * w;
+            if let Some(ga) = ga {
+                row_bands2(
+                    &mut out.data,
+                    ga,
+                    0,
+                    h,
+                    sw,
+                    w,
+                    &(|row0, band, aband| {
+                        group_rows(
+                            row0,
+                            band,
+                            Some(aband),
+                            &gbuf.data,
+                            &galpha,
+                            w,
+                            sw,
+                            ca,
+                            blend,
+                            separable,
+                            smask,
+                        )
+                    }),
+                );
+            } else {
+                row_bands(
+                    &mut out.data,
+                    0,
+                    h,
+                    sw,
+                    &(|row0, band| {
+                        group_rows(
+                            row0, band, None, &gbuf.data, &galpha, w, sw, ca, blend, separable,
+                            smask,
+                        )
+                    }),
+                );
+            }
+            return;
+        }
+        // Pass-through Form (no isolation): paint directly into the
+        // framebuffer, inheriting the graphics state — the arena's leaf
+        // forms rely on this (their fill/stroke alphas and blend come from
+        // the placement's `gs`).
         let mut nested = Interp {
             width: self.width,
             height: self.height,
@@ -864,7 +967,7 @@ impl Interp {
             xobj_depth: self.xobj_depth + 1,
             err: None,
         };
-        if let Err(e) = nested.run_into(&xo.content, out) {
+        if let Err(e) = nested.run_into(&xo.content, out, ga) {
             if self.err.is_none() {
                 self.err = Some(e);
             }
@@ -876,7 +979,13 @@ impl Interp {
     /// orientation-correct (device space is y-down and the stream's first row
     /// is the image top — verified against MuPDF). Axis-aligned CTMs only;
     /// rotated CTMs, image alpha/blend and odd geometries fall back to MuPDF.
-    fn paint_image(&mut self, img: &ImageX, out: &mut Rgb) -> Result<()> {
+    fn paint_image(&mut self, img: &ImageX, out: &mut Rgb, ga: Option<&mut [u8]>) -> Result<()> {
+        // Images inside an isolated group are not implemented: refuse
+        // honestly (fallback) rather than paint ungrouped pixels.
+        if ga.is_some() {
+            self.unsupported(b"Do");
+            return Ok(());
+        }
         let [a, b, c, d, e, f] = self.gs.ctm.0;
         // Rotated CTM: the unit square maps to a tilted quad whose bbox would
         // overdraw the corners. MuPDF handles it; this path does not.
@@ -1088,7 +1197,7 @@ impl Interp {
     /// `sh`: paint a type-1 (function-based) shading. Rows run in parallel
     /// (each pixel's function evaluation is independent); the clip mask ANDs
     /// like every other paint. Unsupported shadings set `err` (MuPDF fallback).
-    fn op_sh(&mut self, args: &[Val], out: &mut Rgb) {
+    fn op_sh(&mut self, args: &[Val], out: &mut Rgb, ga: Option<&mut [u8]>) {
         let Some(Val::Name(name)) = args.first() else {
             self.err = Some(Error("sh: missing shading name".into()));
             return;
@@ -1108,18 +1217,18 @@ impl Interp {
                 // borrows `self.shadings`. Axial shadings carry a small
                 // `Func2`, so the clone is cheap.
                 let sh = sh.clone();
-                return self.op_sh_axial(&sh, out);
+                return self.op_sh_axial(&sh, out, ga);
             }
             3 => {
                 // Same ownership dance as type 2 (small `Func2` clone).
                 let sh = sh.clone();
-                return self.op_sh_radial(&sh, out);
+                return self.op_sh_radial(&sh, out, ga);
             }
             5 => {
                 // Type-5 lattice mesh. The `Arc`'d mesh makes the clone cheap;
                 // `op_sh_mesh` rasterises the triangles with Gouraud shading.
                 let sh = sh.clone();
-                return self.op_sh_mesh(&sh, out);
+                return self.op_sh_mesh(&sh, out, ga);
             }
             other => {
                 self.err = Some(Error(format!("sh: shading type {other} unsupported")));
@@ -1136,7 +1245,6 @@ impl Interp {
         let Some(inv) = invert_ctm(m) else {
             return; // singular: nothing paintable
         };
-        let [ia, ib, ic, id, ie, iff] = inv.0;
         // Device region: /BBox mapped (else the page), intersected with clip.
         let (mut rx0, mut ry0, mut rx1, mut ry1) = match sh.bbox {
             Some([x0, y0, x1, y1]) => {
@@ -1171,178 +1279,70 @@ impl Interp {
         // Type-1 shadings have no `/Extend` (that key belongs to type 2/3);
         // inputs outside the domain are simply not painted.
         let extend = [false, false];
-        let mask = self.clip_mask.as_ref();
+        let mask = self.clip_mask.as_deref();
         // `gs` state a shading must respect: /SMask, `ca`, `BM`.
         let smask = self.gs.smask.as_deref();
         let alpha = self.gs.fill_alpha;
         let blend = self.gs.blend;
         let separable = crate::gstate::blend_separable(blend);
-        row_bands(
-            &mut out.data,
-            y0,
-            y1,
-            sw,
-            &(|row0, band| {
-                let rows = band.len() / sw;
-                if func.simd_safe() {
-                    // SIMD lockstep: four pixels through the static plan at
-                    // once (lane-wise IEEE-identical to the scalar path).
-                    let level = fearless_simd::Level::new();
-                    fearless_simd::dispatch!(level, simd => {
-                        let mut st = std::array::from_fn(|_| f64x4::splat(simd, 0.0));
-                        for r in 0..rows {
-                            let y = (row0 + r) as f64;
-                            let b_rgb = r * sw;
-                            let mut x = x0;
-                            while x + 4 <= x1 {
-                                let mut xs = [0.0f64; 4];
-                                let mut ys = [0.0f64; 4];
-                                let mut ok = [false; 4];
-                                for k in 0..4 {
-                                    let cx = (x + k) as f64 + 0.5;
-                                    let cy = y + 0.5;
-                                    let sx = ia * cx + ic * cy + ie;
-                                    let sy = ib * cx + id * cy + iff;
-                                    if let Some((a, b)) = domain_fit(sx, sy, &domain, extend) {
-                                        xs[k] = a;
-                                        ys[k] = b;
-                                        ok[k] = true;
-                                    }
-                                }
-                                // Skip the function plan entirely when no lane
-                                // is inside the domain (boundary pixels).
-                                if ok[0] || ok[1] || ok[2] || ok[3] {
-                                    let vx = f64x4::from_slice(simd, &xs);
-                                    let vy = f64x4::from_slice(simd, &ys);
-                                    if let Ok(outv) =
-                                        func.eval_simd(&vx, &vy, &mut st, comps)
-                                    {
-                                        let c0 = outv[0].to_array();
-                                        let c1 = outv[1].to_array();
-                                        let c2 = outv[2].to_array();
-                                        let c3 = outv[3].to_array();
-                                        for k in 0..4 {
-                                            if !ok[k] {
-                                                continue;
-                                            }
-                                            let xx = x + k;
-                                            let c = match mask {
-                                                Some(m) => m[(row0 + r) * w + xx],
-                                                None => 255,
-                                            };
-                                            let ci =
-                                                shade_cov(c as u32, smask, (row0 + r) * w + xx, alpha);
-                                            if ci == 0 {
-                                                continue;
-                                            }
-                                            let rgb = Color {
-                                                cs: match comps {
-                                                    1 => 0,
-                                                    3 => 1,
-                                                    _ => 2,
-                                                },
-                                                v: [c0[k], c1[k], c2[k], c3[k]],
-                                            }
-                                            .rgb();
-                                            shade_blend(band, b_rgb + xx * 3, rgb, ci, blend, separable);
-                                        }
-                                    }
-                                }
-                                x += 4;
-                            }
-                            // Remainder: scalar.
-                            let mut st_s = Vec::with_capacity(64);
-                            let mut obuf = Vec::with_capacity(comps);
-                            for xx in x..x1 {
-                                let cx = xx as f64 + 0.5;
-                                let cy = y + 0.5;
-                                let sx = ia * cx + ic * cy + ie;
-                                let sy = ib * cx + id * cy + iff;
-                                let Some((sx, sy)) = domain_fit(sx, sy, &domain, extend) else {
-                                    continue;
-                                };
-                                if func.eval_buf(&[sx, sy], comps, &mut st_s, &mut obuf).is_err() {
-                                    continue;
-                                }
-                                let rgb = Color {
-                                    cs: match comps {
-                                        1 => 0,
-                                        3 => 1,
-                                        _ => 2,
-                                    },
-                                    v: [
-                                        *obuf.first().unwrap_or(&0.0),
-                                        *obuf.get(1).unwrap_or(&0.0),
-                                        *obuf.get(2).unwrap_or(&0.0),
-                                        *obuf.get(3).unwrap_or(&0.0),
-                                    ],
-                                }
-                                .rgb();
-                                let c = match mask {
-                                    Some(m) => m[(row0 + r) * w + xx],
-                                    None => 255,
-                                };
-                                let ci = shade_cov(c as u32, smask, (row0 + r) * w + xx, alpha);
-                                if ci == 0 {
-                                    continue;
-                                }
-                                shade_blend(band, b_rgb + xx * 3, rgb, ci, blend, separable);
-                            }
-                        }
-                    });
-                    return;
-                }
-                // Per-thread scratch: one allocation per band, none per pixel.
-                let mut st = Vec::with_capacity(64);
-                let mut obuf = Vec::with_capacity(comps);
-                for r in 0..rows {
-                    let y = (row0 + r) as f64;
-                    let b_rgb = r * sw;
-                    for x in x0..x1 {
-                        let cx = x as f64 + 0.5;
-                        let cy = y + 0.5;
-                        let sx = ia * cx + ic * cy + ie;
-                        let sy = ib * cx + id * cy + iff;
-                        let Some((sx, sy)) = domain_fit(sx, sy, &domain, extend) else {
-                            continue; // outside domain, extend off
-                        };
-                        if func.eval_buf(&[sx, sy], comps, &mut st, &mut obuf).is_err() {
-                            continue;
-                        }
-                        let rgb = Color {
-                            cs: match comps {
-                                1 => 0,
-                                3 => 1,
-                                _ => 2,
-                            },
-                            v: [
-                                *obuf.first().unwrap_or(&0.0),
-                                *obuf.get(1).unwrap_or(&0.0),
-                                *obuf.get(2).unwrap_or(&0.0),
-                                *obuf.get(3).unwrap_or(&0.0),
-                            ],
-                        }
-                        .rgb();
-                        let c = match mask {
-                            Some(m) => m[(row0 + r) * w + x],
-                            None => 255,
-                        };
-                        let ci = shade_cov(c as u32, smask, (row0 + r) * w + x, alpha);
-                        if ci == 0 {
-                            continue;
-                        }
-                        shade_blend(band, b_rgb + x * 3, rgb, ci, blend, separable);
-                    }
-                }
-            }),
-        );
+        if let Some(ga) = ga {
+            row_bands2(
+                &mut out.data,
+                ga,
+                y0,
+                y1,
+                sw,
+                w,
+                &(|row0, band, aband| {
+                    sh1_band(
+                        row0,
+                        band,
+                        Some(aband),
+                        w,
+                        sw,
+                        x0,
+                        x1,
+                        inv,
+                        func,
+                        &domain,
+                        extend,
+                        comps,
+                        mask,
+                        smask,
+                        alpha,
+                        blend,
+                        separable,
+                    )
+                }),
+            );
+        } else {
+            row_bands(
+                &mut out.data,
+                y0,
+                y1,
+                sw,
+                &(|row0, band| {
+                    sh1_band(
+                        row0, band, None, w, sw, x0, x1, inv, func, &domain, extend, comps, mask,
+                        smask, alpha, blend, separable,
+                    )
+                }),
+            );
+        }
     }
 
     /// `sh` type 2 (axial gradient): project each pixel onto the axis
     /// `/Coords [x0 y0 x1 y1]`, evaluate the exponential function at the
     /// projection parameter, and composite under the clip. Same device-region
     /// / clip machinery as type 1, but the color is a cheap closed form.
-    fn op_sh_axial(&mut self, sh: &Shading, out: &mut Rgb) {
+    fn op_sh_axial(&mut self, sh: &Shading, out: &mut Rgb, ga: Option<&mut [u8]>) {
+        // Isolated-group painting is not implemented for type 2/3/5 shadings
+        // (only the type-1 path carries the group-alpha band): refuse honestly
+        // so the caller falls back instead of painting ungrouped pixels.
+        if ga.is_some() {
+            self.err = Some(Error("sh: isolated-group axial shading".into()));
+            return;
+        }
         let Some(ShadeFunc::Exponential(f2)) = sh.func.as_ref() else {
             self.err = Some(Error("sh: axial shading needs a type-2 function".into()));
             return;
@@ -1464,7 +1464,16 @@ impl Interp {
                         if ci == 0 {
                             continue;
                         }
-                        shade_blend(band, b_rgb + x * 3, rgb, ci, blend, separable);
+                        composite_px(
+                            band,
+                            b_rgb + x * 3,
+                            None,
+                            (row0 + r) * w + x,
+                            rgb,
+                            ci,
+                            blend,
+                            separable,
+                        );
                     }
                 }
             }),
@@ -1476,7 +1485,13 @@ impl Interp {
     /// triangles, so each triangle contributes a fractional coverage (2x2
     /// supersampled) and a colour-weighted sum to every pixel it touches; the
     /// final colour is the coverage-weighted average, blended over the page.
-    fn op_sh_mesh(&mut self, sh: &Shading, out: &mut Rgb) {
+    fn op_sh_mesh(&mut self, sh: &Shading, out: &mut Rgb, ga: Option<&mut [u8]>) {
+        // Isolated-group painting is not implemented for type-5 meshes:
+        // refuse honestly (fallback) rather than paint ungrouped pixels.
+        if ga.is_some() {
+            self.err = Some(Error("sh: isolated-group mesh shading".into()));
+            return;
+        }
         let Some(mesh) = sh.mesh.as_ref() else {
             self.err = Some(Error("sh: mesh shading without mesh data".into()));
             return;
@@ -1620,9 +1635,11 @@ impl Interp {
                     continue;
                 }
                 let base = py * sw + px * 3;
-                shade_blend(
+                composite_px(
                     &mut out.data,
                     base,
+                    None,
+                    idx,
                     [ar as u8, ag as u8, ab as u8],
                     ci,
                     blend,
@@ -1645,7 +1662,14 @@ impl Interp {
     /// FLAT at that end (`s` clamped only after admission). Both radii
     /// zero paints nothing (SH34). Same device-region/clip machinery as
     /// the axial path.
-    fn op_sh_radial(&mut self, sh: &Shading, out: &mut Rgb) {
+    fn op_sh_radial(&mut self, sh: &Shading, out: &mut Rgb, ga: Option<&mut [u8]>) {
+        // Isolated-group painting is not implemented for type 2/3/5 shadings
+        // (only the type-1 path carries the group-alpha band): refuse honestly
+        // so the caller falls back instead of painting ungrouped pixels.
+        if ga.is_some() {
+            self.err = Some(Error("sh: isolated-group radial shading".into()));
+            return;
+        }
         let Some(ShadeFunc::Exponential(f2)) = sh.func.as_ref() else {
             self.err = Some(Error("sh: radial shading needs a type-2 function".into()));
             return;
@@ -1800,7 +1824,16 @@ impl Interp {
                         if ci == 0 {
                             continue;
                         }
-                        shade_blend(band, b_rgb + x * 3, rgb, ci, blend, separable);
+                        composite_px(
+                            band,
+                            b_rgb + x * 3,
+                            None,
+                            (row0 + r) * w + x,
+                            rgb,
+                            ci,
+                            blend,
+                            separable,
+                        );
                     }
                 }
             }),
@@ -2053,8 +2086,17 @@ impl Interp {
     /// Fused clip-AND + blend: intersects the coverage with the clip mask and
     /// blends into `out` in ONE pass over the clip region. Cebolla's hot path
     /// (a fill under a clip) otherwise pays two full-region passes (apply_clips
-    /// then composite).
-    fn composite_clipped(&self, out: &mut Rgb, cov: &[u8], rgb: [u8; 3], alpha: f64, blend: u8) {
+    /// then composite). `ga` is the isolated-group alpha band (page: None).
+    #[allow(clippy::too_many_arguments)]
+    fn composite_clipped(
+        &self,
+        out: &mut Rgb,
+        ga: Option<&mut [u8]>,
+        cov: &[u8],
+        rgb: [u8; 3],
+        alpha: f64,
+        blend: u8,
+    ) {
         let (rx0, ry0, rx1, ry1) =
             self.clip_bbox
                 .unwrap_or((0.0, 0.0, self.width as f64, self.height as f64));
@@ -2062,68 +2104,56 @@ impl Interp {
         let y0 = (ry0 as usize).min(self.height as usize);
         let x1 = (rx1 as usize).min(self.width as usize);
         let y1 = (ry1 as usize).min(self.height as usize);
-        let mask = self.clip_mask.as_ref();
-        let smask = self.gs.smask.as_ref();
+        let mask = self.clip_mask.as_deref();
+        let smask = self.gs.smask.as_deref();
         let w = self.width as usize;
         let sw = 3 * w; // RGB stride of `out.data`
-        row_bands(
-            &mut out.data,
-            y0,
-            y1,
-            sw,
-            &(|row0, band| {
-                let rows = band.len() / sw;
-                for r in 0..rows {
-                    let b_cov = (row0 + r) * w;
-                    let b_rgb = r * sw;
-                    for x in x0..x1 {
-                        let c0 = match mask {
-                            Some(m) => ((cov[b_cov + x] as u32 * m[b_cov + x] as u32) / 255) as u8,
-                            None => cov[b_cov + x],
-                        };
-                        let c = match smask {
-                            Some(sm) => ((c0 as u32 * sm[b_cov + x] as u32) / 255) as u8,
-                            None => c0,
-                        };
-                        // `gs` alpha scales the coverage (1.0 = opaque).
-                        let ci = ((c as f64) * alpha).round().clamp(0.0, 255.0) as u32;
-                        if ci == 0 {
-                            continue;
-                        }
-                        let iv = 255 - ci;
-                        // Non-separable modes blend the whole color at once.
-                        let nonsep = if crate::gstate::blend_separable(blend) {
-                            None
-                        } else {
-                            Some(blend_nonsep(
-                                blend,
-                                [
-                                    band[b_rgb + x * 3] as f64 / 255.0,
-                                    band[b_rgb + x * 3 + 1] as f64 / 255.0,
-                                    band[b_rgb + x * 3 + 2] as f64 / 255.0,
-                                ],
-                                [
-                                    rgb[0] as f64 / 255.0,
-                                    rgb[1] as f64 / 255.0,
-                                    rgb[2] as f64 / 255.0,
-                                ],
-                            ))
-                        };
-                        for ch in 0..3 {
-                            let dst = band[b_rgb + x * 3 + ch] as u32;
-                            let b = match nonsep {
-                                Some(nr) => (nr[ch].clamp(0.0, 1.0) * 255.0).round() as u32,
-                                None => blend_channel(blend, dst, rgb[ch] as u32),
-                            };
-                            band[b_rgb + x * 3 + ch] = ((dst * iv + b * ci + 127) / 255) as u8;
-                        }
-                    }
-                }
-            }),
-        );
+        let separable = crate::gstate::blend_separable(blend);
+        if let Some(ga) = ga {
+            row_bands2(
+                &mut out.data,
+                ga,
+                y0,
+                y1,
+                sw,
+                w,
+                &(|row0, band, aband| {
+                    clipped_rows(
+                        row0,
+                        band,
+                        Some(aband),
+                        w,
+                        x0,
+                        x1,
+                        cov,
+                        mask,
+                        smask,
+                        rgb,
+                        alpha,
+                        blend,
+                        separable,
+                    )
+                }),
+            );
+        } else {
+            row_bands(
+                &mut out.data,
+                y0,
+                y1,
+                sw,
+                &(|row0, band| {
+                    clipped_rows(
+                        row0, band, None, w, x0, x1, cov, mask, smask, rgb, alpha, blend, separable,
+                    )
+                }),
+            );
+        }
     }
 
-    fn paint(&mut self, out: &mut Rgb, mode: PaintMode) {
+    // `ga` is reborrowed per paint call below (the as_deref_mut is a
+    // two-phase reborrow, not a type change — clippy's no-op lint aside).
+    #[allow(clippy::needless_option_as_deref)]
+    fn paint(&mut self, out: &mut Rgb, mut ga: Option<&mut [u8]>, mode: PaintMode) {
         // Move the in-progress subpath into `subs` before rendering.
         self.flush_sub();
         let device = self.device_subs();
@@ -2140,7 +2170,14 @@ impl Interp {
                 let raster = render_region(&device, self.width, self.height, rule, self.clip_bbox);
                 let a = self.gs.fill_alpha;
                 let bl = self.gs.blend;
-                self.composite_clipped(out, raster.coverage(), self.gs.fill.rgb(), a, bl);
+                self.composite_clipped(
+                    out,
+                    ga.as_deref_mut(),
+                    raster.coverage(),
+                    self.gs.fill.rgb(),
+                    a,
+                    bl,
+                );
             }
             PaintMode::Stroke => {
                 let stroked = self.stroke_polys(&device);
@@ -2155,13 +2192,27 @@ impl Interp {
                 self.apply_dash_duty(raster.coverage_mut());
                 let a = self.gs.stroke_alpha;
                 let bl = self.gs.blend;
-                self.composite(out, raster.coverage(), self.gs.stroke.rgb(), a, bl);
+                self.composite(
+                    out,
+                    ga.as_deref_mut(),
+                    raster.coverage(),
+                    self.gs.stroke.rgb(),
+                    a,
+                    bl,
+                );
             }
             PaintMode::FillStroke(rule) => {
                 let raster = render_region(&device, self.width, self.height, rule, self.clip_bbox);
                 let af = self.gs.fill_alpha;
                 let bl = self.gs.blend;
-                self.composite_clipped(out, raster.coverage(), self.gs.fill.rgb(), af, bl);
+                self.composite_clipped(
+                    out,
+                    ga.as_deref_mut(),
+                    raster.coverage(),
+                    self.gs.fill.rgb(),
+                    af,
+                    bl,
+                );
                 let stroked = self.stroke_polys(&device);
                 let mut raster = render_region(
                     &stroked,
@@ -2173,7 +2224,14 @@ impl Interp {
                 self.apply_clips(raster.coverage_mut());
                 self.apply_dash_duty(raster.coverage_mut());
                 let ast = self.gs.stroke_alpha;
-                self.composite(out, raster.coverage(), self.gs.stroke.rgb(), ast, bl);
+                self.composite(
+                    out,
+                    ga.as_deref_mut(),
+                    raster.coverage(),
+                    self.gs.stroke.rgb(),
+                    ast,
+                    bl,
+                );
             }
         }
         self.path.clear();
@@ -2289,7 +2347,16 @@ impl Interp {
         }
     }
 
-    fn composite(&self, out: &mut Rgb, cov: &[u8], rgb: [u8; 3], alpha: f64, blend: u8) {
+    #[allow(clippy::too_many_arguments)]
+    fn composite(
+        &self,
+        out: &mut Rgb,
+        ga: Option<&mut [u8]>,
+        cov: &[u8],
+        rgb: [u8; 3],
+        alpha: f64,
+        blend: u8,
+    ) {
         // `cov` is bounded to the active clip region (render_region), so the
         // blend loop only walks that region — outside it coverage is zero.
         let (x0, y0, x1, y1) = match self.clip_bbox {
@@ -2302,60 +2369,399 @@ impl Interp {
             None => (0, 0, self.width as usize, self.height as usize),
         };
         let w = self.width as usize;
-        let smask = self.gs.smask.as_ref();
+        let smask = self.gs.smask.as_deref();
         let sw = 3 * w;
-        row_bands(
-            &mut out.data,
-            y0,
-            y1,
-            sw,
-            &(|row0, band| {
-                let rows = band.len() / sw;
-                for r in 0..rows {
-                    let b_cov = (row0 + r) * w;
-                    let b_rgb = r * sw;
-                    for x in x0..x1 {
-                        let c0 = cov[b_cov + x];
-                        let c = match smask {
-                            Some(sm) => ((c0 as u32 * sm[b_cov + x] as u32) / 255) as u8,
-                            None => c0,
-                        };
-                        // `gs` alpha scales the coverage (1.0 = opaque).
-                        let ci = ((c as f64) * alpha).round().clamp(0.0, 255.0) as u32;
-                        if ci == 0 {
-                            continue;
-                        }
-                        let iv = 255 - ci;
-                        // Non-separable modes blend the whole color at once.
-                        let nonsep = if crate::gstate::blend_separable(blend) {
-                            None
-                        } else {
-                            Some(blend_nonsep(
-                                blend,
-                                [
-                                    band[b_rgb + x * 3] as f64 / 255.0,
-                                    band[b_rgb + x * 3 + 1] as f64 / 255.0,
-                                    band[b_rgb + x * 3 + 2] as f64 / 255.0,
-                                ],
-                                [
-                                    rgb[0] as f64 / 255.0,
-                                    rgb[1] as f64 / 255.0,
-                                    rgb[2] as f64 / 255.0,
-                                ],
-                            ))
-                        };
-                        for ch in 0..3 {
-                            let dst = band[b_rgb + x * 3 + ch] as u32;
-                            let b = match nonsep {
-                                Some(nr) => (nr[ch].clamp(0.0, 1.0) * 255.0).round() as u32,
-                                None => blend_channel(blend, dst, rgb[ch] as u32),
-                            };
-                            band[b_rgb + x * 3 + ch] = ((dst * iv + b * ci + 127) / 255) as u8;
+        let separable = crate::gstate::blend_separable(blend);
+        if let Some(ga) = ga {
+            row_bands2(
+                &mut out.data,
+                ga,
+                y0,
+                y1,
+                sw,
+                w,
+                &(|row0, band, aband| {
+                    stroke_rows(
+                        row0,
+                        band,
+                        Some(aband),
+                        w,
+                        x0,
+                        x1,
+                        cov,
+                        smask,
+                        rgb,
+                        alpha,
+                        blend,
+                        separable,
+                    )
+                }),
+            );
+        } else {
+            row_bands(
+                &mut out.data,
+                y0,
+                y1,
+                sw,
+                &(|row0, band| {
+                    stroke_rows(
+                        row0, band, None, w, x0, x1, cov, smask, rgb, alpha, blend, separable,
+                    )
+                }),
+            );
+        }
+    }
+}
+
+/// One band of the isolated-group composite (`op_do`): the group buffer
+/// (color premultiplied on black) + its accumulated alpha. Source coverage =
+/// group alpha × `ca` × /SMask; source color unpremultiplied; composited
+/// over the parent with the caller's blend mode. `ga` Some = the PARENT is
+/// itself a group (ISO partial-backdrop formula + parent alpha update).
+#[allow(clippy::too_many_arguments)]
+fn group_rows(
+    row0: usize,
+    band: &mut [u8],
+    mut ga: Option<&mut [u8]>,
+    gbuf: &[u8],
+    galpha: &[u8],
+    w: usize,
+    sw: usize,
+    ca: f64,
+    blend: u8,
+    separable: bool,
+    smask: Option<&[u8]>,
+) {
+    let rows = band.len() / sw;
+    for r in 0..rows {
+        let b_src = (row0 + r) * w;
+        let b_rgb = r * sw;
+        for x in 0..w {
+            let ag = galpha[b_src + x] as u32;
+            if ag == 0 {
+                continue;
+            }
+            // Effective source coverage: group alpha × /SMask × `ca`.
+            let mut ci = ag;
+            if let Some(sm) = smask {
+                ci = (ci * sm[b_src + x] as u32) / 255;
+            }
+            if ca < 1.0 {
+                ci = ((ci as f64) * ca).round().clamp(0.0, 255.0) as u32;
+            }
+            if ci == 0 {
+                continue;
+            }
+            // Unpremultiply the group color (stored premultiplied on black).
+            let src = [
+                ((gbuf[(b_src + x) * 3] as u32) * 255 / ag).min(255) as u8,
+                ((gbuf[(b_src + x) * 3 + 1] as u32) * 255 / ag).min(255) as u8,
+                ((gbuf[(b_src + x) * 3 + 2] as u32) * 255 / ag).min(255) as u8,
+            ];
+            composite_px(
+                band,
+                b_rgb + x * 3,
+                ga.as_deref_mut(),
+                r * w + x,
+                src,
+                ci,
+                blend,
+                separable,
+            );
+        }
+    }
+}
+
+/// One band of `composite_clipped`: clip-AND the coverage, scale by `ca`,
+/// then `composite_px` each pixel. `ga` Some = isolated-group band.
+#[allow(clippy::too_many_arguments)]
+fn clipped_rows(
+    row0: usize,
+    band: &mut [u8],
+    mut ga: Option<&mut [u8]>,
+    w: usize,
+    x0: usize,
+    x1: usize,
+    cov: &[u8],
+    mask: Option<&[u8]>,
+    smask: Option<&[u8]>,
+    rgb: [u8; 3],
+    alpha: f64,
+    blend: u8,
+    separable: bool,
+) {
+    let sw = 3 * w;
+    let rows = band.len() / sw;
+    for r in 0..rows {
+        let b_cov = (row0 + r) * w;
+        let b_rgb = r * sw;
+        for x in x0..x1 {
+            let c0 = match mask {
+                Some(m) => ((cov[b_cov + x] as u32 * m[b_cov + x] as u32) / 255) as u8,
+                None => cov[b_cov + x],
+            };
+            let c = match smask {
+                Some(sm) => ((c0 as u32 * sm[b_cov + x] as u32) / 255) as u8,
+                None => c0,
+            };
+            // `gs` alpha scales the coverage (1.0 = opaque).
+            let ci = ((c as f64) * alpha).round().clamp(0.0, 255.0) as u32;
+            composite_px(
+                band,
+                b_rgb + x * 3,
+                ga.as_deref_mut(),
+                r * w + x,
+                rgb,
+                ci,
+                blend,
+                separable,
+            );
+        }
+    }
+}
+
+/// One band of `composite` (stroke): smask-scale the coverage, scale by the
+/// stroke alpha, then `composite_px` each pixel.
+#[allow(clippy::too_many_arguments)]
+fn stroke_rows(
+    row0: usize,
+    band: &mut [u8],
+    mut ga: Option<&mut [u8]>,
+    w: usize,
+    x0: usize,
+    x1: usize,
+    cov: &[u8],
+    smask: Option<&[u8]>,
+    rgb: [u8; 3],
+    alpha: f64,
+    blend: u8,
+    separable: bool,
+) {
+    let sw = 3 * w;
+    let rows = band.len() / sw;
+    for r in 0..rows {
+        let b_cov = (row0 + r) * w;
+        let b_rgb = r * sw;
+        for x in x0..x1 {
+            let c0 = cov[b_cov + x];
+            let c = match smask {
+                Some(sm) => ((c0 as u32 * sm[b_cov + x] as u32) / 255) as u8,
+                None => c0,
+            };
+            // `gs` alpha scales the coverage (1.0 = opaque).
+            let ci = ((c as f64) * alpha).round().clamp(0.0, 255.0) as u32;
+            composite_px(
+                band,
+                b_rgb + x * 3,
+                ga.as_deref_mut(),
+                r * w + x,
+                rgb,
+                ci,
+                blend,
+                separable,
+            );
+        }
+    }
+}
+
+/// One band of `op_sh` type 1: evaluate the type-4 function per pixel
+/// (SIMD lockstep when safe) and `composite_px` each hit. `ga` Some =
+/// isolated-group band (alpha updated alongside the color).
+#[allow(clippy::too_many_arguments)]
+fn sh1_band(
+    row0: usize,
+    band: &mut [u8],
+    mut ga: Option<&mut [u8]>,
+    w: usize,
+    sw: usize,
+    x0: usize,
+    x1: usize,
+    inv: Ctm,
+    func: &Func4,
+    domain: &[f64],
+    extend: [bool; 2],
+    comps: usize,
+    mask: Option<&[u8]>,
+    smask: Option<&[u8]>,
+    alpha: f64,
+    blend: u8,
+    separable: bool,
+) {
+    let [ia, ib, ic, id, ie, iff] = inv.0;
+    let rows = band.len() / sw;
+    if func.simd_safe() {
+        // SIMD lockstep: four pixels through the static plan at once
+        // (lane-wise IEEE-identical to the scalar path).
+        let level = fearless_simd::Level::new();
+        fearless_simd::dispatch!(level, simd => {
+            let mut st = std::array::from_fn(|_| f64x4::splat(simd, 0.0));
+            for r in 0..rows {
+                let y = (row0 + r) as f64;
+                let b_rgb = r * sw;
+                let mut x = x0;
+                while x + 4 <= x1 {
+                    let mut xs = [0.0f64; 4];
+                    let mut ys = [0.0f64; 4];
+                    let mut ok = [false; 4];
+                    for k in 0..4 {
+                        let cx = (x + k) as f64 + 0.5;
+                        let cy = y + 0.5;
+                        let sx = ia * cx + ic * cy + ie;
+                        let sy = ib * cx + id * cy + iff;
+                        if let Some((a, b)) = domain_fit(sx, sy, domain, extend) {
+                            xs[k] = a;
+                            ys[k] = b;
+                            ok[k] = true;
                         }
                     }
+                    // Skip the function plan entirely when no lane is inside
+                    // the domain (boundary pixels).
+                    if ok[0] || ok[1] || ok[2] || ok[3] {
+                        let vx = f64x4::from_slice(simd, &xs);
+                        let vy = f64x4::from_slice(simd, &ys);
+                        if let Ok(outv) = func.eval_simd(&vx, &vy, &mut st, comps) {
+                            let c0 = outv[0].to_array();
+                            let c1 = outv[1].to_array();
+                            let c2 = outv[2].to_array();
+                            let c3 = outv[3].to_array();
+                            for k in 0..4 {
+                                if !ok[k] {
+                                    continue;
+                                }
+                                let xx = x + k;
+                                let c = match mask {
+                                    Some(m) => m[(row0 + r) * w + xx],
+                                    None => 255,
+                                };
+                                let ci = shade_cov(c as u32, smask, (row0 + r) * w + xx, alpha);
+                                if ci == 0 {
+                                    continue;
+                                }
+                                let rgb = Color {
+                                    cs: match comps {
+                                        1 => 0,
+                                        3 => 1,
+                                        _ => 2,
+                                    },
+                                    v: [c0[k], c1[k], c2[k], c3[k]],
+                                }
+                                .rgb();
+                                composite_px(
+                                    band,
+                                    b_rgb + xx * 3,
+                                    ga.as_deref_mut(),
+                                    r * w + xx,
+                                    rgb,
+                                    ci,
+                                    blend,
+                                    separable,
+                                );
+                            }
+                        }
+                    }
+                    x += 4;
                 }
-            }),
-        );
+                // Remainder: scalar.
+                let mut st_s = Vec::with_capacity(64);
+                let mut obuf = Vec::with_capacity(comps);
+                for xx in x..x1 {
+                    let cx = xx as f64 + 0.5;
+                    let cy = y + 0.5;
+                    let sx = ia * cx + ic * cy + ie;
+                    let sy = ib * cx + id * cy + iff;
+                    let Some((sx, sy)) = domain_fit(sx, sy, domain, extend) else {
+                        continue;
+                    };
+                    if func.eval_buf(&[sx, sy], comps, &mut st_s, &mut obuf).is_err() {
+                        continue;
+                    }
+                    let rgb = Color {
+                        cs: match comps {
+                            1 => 0,
+                            3 => 1,
+                            _ => 2,
+                        },
+                        v: [
+                            *obuf.first().unwrap_or(&0.0),
+                            *obuf.get(1).unwrap_or(&0.0),
+                            *obuf.get(2).unwrap_or(&0.0),
+                            *obuf.get(3).unwrap_or(&0.0),
+                        ],
+                    }
+                    .rgb();
+                    let c = match mask {
+                        Some(m) => m[(row0 + r) * w + xx],
+                        None => 255,
+                    };
+                    let ci = shade_cov(c as u32, smask, (row0 + r) * w + xx, alpha);
+                    if ci == 0 {
+                        continue;
+                    }
+                    composite_px(
+                        band,
+                        b_rgb + xx * 3,
+                        ga.as_deref_mut(),
+                        r * w + xx,
+                        rgb,
+                        ci,
+                        blend,
+                        separable,
+                    );
+                }
+            }
+        });
+        return;
+    }
+    // Per-thread scratch: one allocation per band, none per pixel.
+    let mut st = Vec::with_capacity(64);
+    let mut obuf = Vec::with_capacity(comps);
+    for r in 0..rows {
+        let y = (row0 + r) as f64;
+        let b_rgb = r * sw;
+        for x in x0..x1 {
+            let cx = x as f64 + 0.5;
+            let cy = y + 0.5;
+            let sx = ia * cx + ic * cy + ie;
+            let sy = ib * cx + id * cy + iff;
+            let Some((sx, sy)) = domain_fit(sx, sy, domain, extend) else {
+                continue; // outside domain, extend off
+            };
+            if func.eval_buf(&[sx, sy], comps, &mut st, &mut obuf).is_err() {
+                continue;
+            }
+            let rgb = Color {
+                cs: match comps {
+                    1 => 0,
+                    3 => 1,
+                    _ => 2,
+                },
+                v: [
+                    *obuf.first().unwrap_or(&0.0),
+                    *obuf.get(1).unwrap_or(&0.0),
+                    *obuf.get(2).unwrap_or(&0.0),
+                    *obuf.get(3).unwrap_or(&0.0),
+                ],
+            }
+            .rgb();
+            let c = match mask {
+                Some(m) => m[(row0 + r) * w + x],
+                None => 255,
+            };
+            let ci = shade_cov(c as u32, smask, (row0 + r) * w + x, alpha);
+            if ci == 0 {
+                continue;
+            }
+            composite_px(
+                band,
+                b_rgb + x * 3,
+                ga.as_deref_mut(),
+                r * w + x,
+                rgb,
+                ci,
+                blend,
+                separable,
+            );
+        }
     }
 }
 
@@ -2452,38 +2858,148 @@ fn shade_cov(c0: u32, smask: Option<&[u8]>, idx: usize, alpha: f64) -> u32 {
     c
 }
 
-/// Blend `src` (0..255 per channel) over `band[base..base+3]` with source
-/// coverage `ci` (0..=255) under blend mode `blend`. Same integer rounding
-/// as the path compositor: `(dst·iv + b·ci + 127)/255`.
+/// One composite step: `src` (0..255 per channel) at effective coverage
+/// `ci` (0..255) over the pixel at color offset `base` in `band`. `ga` is
+/// the group-alpha band when painting into an isolated group (page canvas:
+/// `None`, backdrop opaque); `idx` is the BAND-RELATIVE pixel index (the
+/// alpha band arrives banded from `row_bands2`).
+/// ISO 32000-1 §11.3.6, in the three backdrop regimes:
+/// - opaque (page canvas, or group alpha 255): the fast formula
+///   `(dst·iv + b·ci + 127)/255` — byte-identical to the pre-group engine;
+/// - transparent (group alpha 0): every blend mode yields the source;
+/// - partial: the full straight-alpha formula over the premultiplied-on-
+///   black stored color (`iso_composite_px`).
+///
+/// The alpha channel itself is always plain source-over on `ci` (it does
+/// not depend on the color blend formula).
 #[inline]
-fn shade_blend(band: &mut [u8], base: usize, src: [u8; 3], ci: u32, blend: u8, separable: bool) {
-    let iv = 255 - ci;
-    // Non-separable modes blend the whole color at once.
-    let nonsep = if separable {
-        None
-    } else {
-        Some(blend_nonsep(
-            blend,
-            [
-                band[base] as f64 / 255.0,
-                band[base + 1] as f64 / 255.0,
-                band[base + 2] as f64 / 255.0,
-            ],
-            [
-                src[0] as f64 / 255.0,
-                src[1] as f64 / 255.0,
-                src[2] as f64 / 255.0,
-            ],
-        ))
-    };
-    for ch in 0..3 {
-        let dst = band[base + ch] as u32;
-        let b = match nonsep {
-            Some(nr) => (nr[ch].clamp(0.0, 1.0) * 255.0).round() as u32,
-            None => blend_channel(blend, dst, src[ch] as u32),
-        };
-        band[base + ch] = ((dst * iv + b * ci + 127) / 255) as u8;
+#[allow(clippy::too_many_arguments)]
+fn composite_px(
+    band: &mut [u8],
+    base: usize,
+    ga: Option<&mut [u8]>,
+    idx: usize,
+    src: [u8; 3],
+    ci: u32,
+    blend: u8,
+    separable: bool,
+) {
+    let ad = ga.as_ref().map_or(255, |g| g[idx] as u32);
+    if let Some(g) = ga {
+        g[idx] = (ci + (ad * (255 - ci) + 127) / 255).min(255) as u8;
     }
+    if ci == 0 {
+        return;
+    }
+    if ad == 0 {
+        // Transparent backdrop: blending with transparency yields the
+        // source — stored PREMULTIPLIED (the group buffer convention: the
+        // group composite unpremultiplies by the alpha channel).
+        for ch in 0..3 {
+            band[base + ch] = (((src[ch] as u32) * ci + 127) / 255) as u8;
+        }
+        return;
+    }
+    let dst = [
+        band[base] as u32,
+        band[base + 1] as u32,
+        band[base + 2] as u32,
+    ];
+    if ad == 255 {
+        // Opaque backdrop: the pre-group formula.
+        let iv = 255 - ci;
+        let nonsep = if separable {
+            None
+        } else {
+            Some(blend_nonsep(
+                blend,
+                [
+                    dst[0] as f64 / 255.0,
+                    dst[1] as f64 / 255.0,
+                    dst[2] as f64 / 255.0,
+                ],
+                [
+                    src[0] as f64 / 255.0,
+                    src[1] as f64 / 255.0,
+                    src[2] as f64 / 255.0,
+                ],
+            ))
+        };
+        for ch in 0..3 {
+            let b = match nonsep {
+                Some(nr) => (nr[ch].clamp(0.0, 1.0) * 255.0).round() as u32,
+                None => blend_channel(blend, dst[ch], src[ch] as u32),
+            };
+            band[base + ch] = ((dst[ch] * iv + b * ci + 127) / 255) as u8;
+        }
+    } else {
+        let out = iso_composite_px(dst, src, ci, ad, blend, separable);
+        band[base] = out[0];
+        band[base + 1] = out[1];
+        band[base + 2] = out[2];
+    }
+}
+
+/// Full ISO 32000-1 §11.3.6 composite of `src` (coverage `ci`) over a group
+/// pixel with backdrop alpha `ad` (0 < ad < 255) and stored color `dst`
+/// (premultiplied on black). Unpremultiplies the backdrop, applies the
+/// blend, and stores the result premultiplied. Only called for partial
+/// backdrops; the exact formula the arena reference model uses.
+#[inline]
+fn iso_composite_px(
+    dst: [u32; 3],
+    src: [u8; 3],
+    ci: u32,
+    ad: u32,
+    blend: u8,
+    separable: bool,
+) -> [u8; 3] {
+    let adf = ad as f64 / 255.0;
+    let cif = ci as f64 / 255.0;
+    let ar = adf + cif - adf * cif; // resulting alpha (0..1)
+    let t = cif / ar; // source weight in the ISO formula
+                      // Backdrop unpremultiplied (stored = C·α): Cb = dst / ad, in 0..1.
+    let cb = [
+        dst[0] as f64 / ad as f64,
+        dst[1] as f64 / ad as f64,
+        dst[2] as f64 / ad as f64,
+    ];
+    let cs = [
+        src[0] as f64 / 255.0,
+        src[1] as f64 / 255.0,
+        src[2] as f64 / 255.0,
+    ];
+    let b = if separable {
+        [
+            blend_channel(
+                blend,
+                (cb[0] * 255.0).round() as u32,
+                (cs[0] * 255.0).round() as u32,
+            ) as f64
+                / 255.0,
+            blend_channel(
+                blend,
+                (cb[1] * 255.0).round() as u32,
+                (cs[1] * 255.0).round() as u32,
+            ) as f64
+                / 255.0,
+            blend_channel(
+                blend,
+                (cb[2] * 255.0).round() as u32,
+                (cs[2] * 255.0).round() as u32,
+            ) as f64
+                / 255.0,
+        ]
+    } else {
+        blend_nonsep(blend, cb, cs)
+    };
+    // Co = (1-t)·Cb + t·((1-αd)·Cs + αd·B(Cb,Cs)); store premultiplied.
+    let mut out = [0u8; 3];
+    for ch in 0..3 {
+        let co = (1.0 - t) * cb[ch] + t * ((1.0 - adf) * cs[ch] + adf * b[ch]);
+        out[ch] = (co * ar * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+    out
 }
 
 /// Separable blend function B(Cb, Cs) for a blend-mode id, returned in 0..255.
@@ -3042,6 +3558,7 @@ mod tests {
             content: b"0 g 0 0 10 20 re f".to_vec(),
             bbox: [0.0, 0.0, 20.0, 20.0],
             matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            isolated: false,
             xobjects: Vec::new(),
             gstates: Vec::new(),
             shadings: Vec::new(),
@@ -3175,6 +3692,7 @@ mod tests {
             content: b"0 g 0 0 10 20 re f".to_vec(),
             bbox: [0.0, 0.0, 20.0, 20.0],
             matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            isolated: false,
             xobjects: Vec::new(),
             gstates: Vec::new(),
             shadings: Vec::new(),
@@ -3453,6 +3971,7 @@ mod tests {
             content: content.to_vec(),
             bbox: [0.0, 0.0, 10.0, 10.0],
             matrix,
+            isolated: false,
             xobjects: Vec::new(),
             gstates: Vec::new(),
             shadings: Vec::new(),
@@ -3590,6 +4109,42 @@ mod tests {
         let p = img.pixel(5, 5);
         assert!((p[0] as i32 - 127).abs() <= 2, "got {p:?}");
         assert_eq!(p, [p[0], p[0], p[0]], "gray, got {p:?}");
+    }
+
+    #[test]
+    fn do_isolated_group_accumulates_alpha() {
+        // An isolated /Group /I true form: its two overlapping half-alpha
+        // rectangles composite INSIDE the group (ISO §11.3.6 on the group
+        // alpha), and the accumulated group composites over the page once.
+        // Pass-through (non-isolated) painting would give a different tone
+        // at the overlap ([96, 64, 160] instead of [127, 63, 191]).
+        let mut form = test_xobject(
+            b"G",
+            b"/A gs 1 0 0 rg 0 0 10 10 re f /A gs 0 0 1 rg 5 5 10 10 re f",
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        );
+        form.isolated = true;
+        form.gstates.push(crate::gstate::ExtGState {
+            name: b"A".to_vec(),
+            fill_alpha: 0.5,
+            fill_alpha_set: true,
+            stroke_alpha: 1.0,
+            stroke_alpha_set: false,
+            bm: crate::gstate::BM_NORMAL,
+            smask: None,
+        });
+        let img = Interp::new(20, 20)
+            .with_xobjects(vec![form])
+            .run(b"/G Do")
+            .expect("run");
+        let p = img.pixel(7, 7); // overlap region
+                                 // Group: red at alpha ~128 stored premultiplied, then blue at alpha
+                                 // ~128 over it -> ar ~0.75; Normal blend collapses the ISO term to
+                                 // Cs, so Co = (1-t)·red + t·blue with t ~ 2/3 = [85, 0, 170];
+                                 // over white at ar ~ 192: [127, 63, 191].
+        assert!((p[0] as i32 - 127).abs() <= 3, "R got {p:?}");
+        assert!((p[1] as i32 - 63).abs() <= 3, "G got {p:?}");
+        assert!((p[2] as i32 - 191).abs() <= 3, "B got {p:?}");
     }
 
     /// Write a one-page PDF with a single Flate-compressed image XObject

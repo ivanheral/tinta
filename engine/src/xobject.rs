@@ -1,9 +1,11 @@
 //! Page Form-XObject resolution: `/Resources/XObject` entries whose
-//! `/Subtype` is `/Form` (and that carry no `/Group`) are resolved — decoded
-//! content plus `/BBox` and `/Matrix` — so the interpreter can recurse into
-//! them with the `Do` operator. Image XObjects and transparency groups are
-//! intentionally skipped: the engine cannot render those, so `Do` on their
-//! names finds nothing and the caller falls back to MuPDF honestly.
+//! `/Subtype` is `/Form` are resolved — decoded content plus `/BBox`,
+//! `/Matrix` and `/Group /I` — so the interpreter can recurse into them with
+//! the `Do` operator. A form with `/Group /I true` is an isolated
+//! transparency group (the interpreter renders it offscreen and composites);
+//! a form with a plain `/Group` passes through. Image XObjects the engine
+//! cannot stream-paint are skipped: `Do` on their names finds nothing and the
+//! caller falls back to MuPDF honestly.
 
 use crate::decompress::{self, STREAM_BUDGET};
 use crate::error::{Error, Result};
@@ -21,7 +23,7 @@ use std::collections::HashSet;
 /// back to MuPDF instead of overflowing the stack.
 const RES_DEPTH_CAP: usize = 32;
 
-/// One resolved `/XObject` entry (subtype `/Form`, no `/Group`).
+/// One resolved `/XObject` entry (subtype `/Form`).
 #[derive(Clone, Debug)]
 pub struct XObject {
     pub name: Vec<u8>,
@@ -31,6 +33,11 @@ pub struct XObject {
     pub bbox: [f64; 4],
     /// `/Matrix` (identity when absent).
     pub matrix: [f64; 6],
+    /// `/Group /I true`: isolated transparency group — the interpreter
+    /// renders the form offscreen and composites the group over the parent
+    /// (ISO 32000-1 §11.3.6). `/Group` without `/I` (MuPDF's rule: absent
+    /// means NOT isolated) passes through like a plain form.
+    pub isolated: bool,
     /// The Form's OWN `/Resources/XObject` entries (recursive, cycle-guarded):
     /// a Form's content resolves names against its own resources, never the
     /// caller's (ISO 32000-1 §8.8 — inheritance is a Pages-only mechanism).
@@ -237,6 +244,24 @@ fn res_of<'a>(sdict: &Dict<'a>, store: &Store<'a>) -> Result<Option<Val<'a>>> {
     }
 }
 
+/// `/Group /I true` — isolated transparency group. MuPDF's rule: `/I`
+/// absent (or a plain `/Group`) means NOT isolated; only an explicit
+/// `/I true` isolates. Indirect `/Group` dicts are resolved.
+fn group_isolated(store: &Store, sdict: &Dict) -> Result<bool> {
+    let Some(g) = sdict.get(b"Group") else {
+        return Ok(false);
+    };
+    let g = match g.as_ref() {
+        Some((num, _)) => store.get(num)?,
+        None => Some(g.clone()),
+    };
+    Ok(g.and_then(|v| {
+        v.as_dict()
+            .and_then(|d| d.get(b"I"))
+            .and_then(|v| v.as_bool())
+    }) == Some(true))
+}
+
 /// Resolve a `/Resources/XObject` dictionary into renderable Form XObjects,
 /// each carrying its OWN recursively resolved resources. `visited` guards
 /// cycles (a Form referencing an ancestor leaves that entry unresolved, so
@@ -274,10 +299,7 @@ fn xobjects_from_res(
             Some(Val::Name(n)) if n.as_ref() == b"Form" => {}
             _ => continue,
         }
-        // Transparency groups need compositing the engine lacks: skip them.
-        if sdict.get(b"Group").is_some() {
-            continue;
-        }
+        let isolated = group_isolated(store, sdict)?;
         let bbox = {
             let b = num_array(sdict, b"BBox", 4)?
                 .ok_or_else(|| Error("/BBox missing on Form XObject".to_string()))?;
@@ -312,6 +334,7 @@ fn xobjects_from_res(
             content,
             bbox,
             matrix,
+            isolated,
             xobjects: fr.xobjects,
             gstates: fr.gstates,
             shadings: fr.shadings,
@@ -381,6 +404,7 @@ pub(crate) fn resolve_form_at(store: &Store, obj: u32, depth: usize) -> Result<O
         content,
         bbox,
         matrix,
+        isolated: group_isolated(store, sdict)?,
         xobjects: fr.xobjects,
         gstates: fr.gstates,
         shadings: fr.shadings,
