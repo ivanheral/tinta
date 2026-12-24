@@ -681,11 +681,12 @@ impl Interp {
                 }
             }
             // Operators the v1 engine does not paint (text, inline images,
-            // XObjects, transparency, marked content): hard error so the
-            // caller falls back to MuPDF instead of rendering a blank page.
+            // XObjects, transparency): hard error so the caller falls back to
+            // MuPDF instead of rendering a blank page. Marked-content
+            // operators (BMC/BDC/EMC/BX/EX/MP/DP) are NOT here: they never
+            // paint, so skipping them is safe (the Pluma interleaves them).
             b"BT" | b"ET" | b"Tf" | b"Td" | b"TD" | b"Tm" | b"T*" | b"Tj" | b"TJ" | b"'"
-            | b"\"" | b"BI" | b"ID" | b"EI" | b"BDC" | b"BMC" | b"EMC" | b"BX" | b"EX" | b"MP"
-            | b"DP" => self.unsupported(op),
+            | b"\"" | b"BI" | b"ID" | b"EI" => self.unsupported(op),
             b"gs" => self.op_gs(args),
             b"Do" => self.op_do(args, out),
             b"sh" => self.op_sh(args, out),

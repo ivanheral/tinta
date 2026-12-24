@@ -257,6 +257,23 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Like `skip_ws`, but on a bare cursor without moving the parser: used by
+    /// the indirect-reference peek, which must not consume on a failed match.
+    fn skip_ws_comments(&self, mut p: usize) -> usize {
+        loop {
+            while p < self.d.len() && is_ws(self.d[p]) {
+                p += 1;
+            }
+            if p < self.d.len() && self.d[p] == b'%' {
+                while p < self.d.len() && self.d[p] != b'\n' && self.d[p] != b'\r' {
+                    p += 1;
+                }
+                continue;
+            }
+            return p;
+        }
+    }
+
     fn peek(&self) -> Option<u8> {
         self.d.get(self.pos).copied()
     }
@@ -358,11 +375,10 @@ impl<'a> Parser<'a> {
         if !(0..=u32::MAX as i64).contains(&n) {
             return Some(Val::Int(n));
         }
-        // Peek: whitespace, integer generation, whitespace, `R`.
-        let mut p = self.pos;
-        while p < self.d.len() && is_ws(self.d[p]) {
-            p += 1;
-        }
+        // Peek: whitespace, integer generation, whitespace, `R`. Comments
+        // (`%...` to EOL, ISO 32000-1 §7.2.2) count as whitespace between the
+        // tokens, so `8 0 %c\nR` is still a reference.
+        let mut p = self.skip_ws_comments(self.pos);
         let gen_start = p;
         while p < self.d.len() && is_digit(self.d[p]) {
             p += 1;
@@ -372,10 +388,7 @@ impl<'a> Parser<'a> {
                 .ok()
                 .and_then(|s| s.parse::<u16>().ok())
             {
-                let mut q = p;
-                while q < self.d.len() && is_ws(self.d[q]) {
-                    q += 1;
-                }
+                let q = self.skip_ws_comments(p);
                 if self.d[q..].starts_with(b"R") {
                     let after_r = q + 1;
                     let ok = after_r >= self.d.len()
@@ -741,6 +754,25 @@ mod tests {
             Parser::new(b"5 0 X").next_val(),
             Some(Val::Int(5))
         ));
+    }
+
+    #[test]
+    fn refs_tolerate_comments() {
+        // ISO 32000-1 §7.2.2: `%...` to EOL is a comment (whitespace); the
+        // Pluma in generar.py inserts them between reference tokens.
+        match parse("8 0 %783775\nR") {
+            Val::Ref(n, g) => assert_eq!((n, g), (8, 0)),
+            _ => panic!("expected ref"),
+        }
+        match parse("<< /Length 8 0 %c\nR >>") {
+            Val::Dict(d) => assert_eq!(d.get_ref(b"Length"), Some((8, 0))),
+            _ => panic!(),
+        }
+        // A comment before the generation number too.
+        match parse("8 %c\n0 R") {
+            Val::Ref(n, g) => assert_eq!((n, g), (8, 0)),
+            _ => panic!(),
+        }
     }
 
     #[test]
