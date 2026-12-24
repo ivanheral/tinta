@@ -1171,6 +1171,11 @@ impl Interp {
         // inputs outside the domain are simply not painted.
         let extend = [false, false];
         let mask = self.clip_mask.as_ref();
+        // `gs` state a shading must respect: /SMask, `ca`, `BM`.
+        let smask = self.gs.smask.as_deref();
+        let alpha = self.gs.fill_alpha;
+        let blend = self.gs.blend;
+        let separable = crate::gstate::blend_separable(blend);
         row_bands(
             &mut out.data,
             y0,
@@ -1224,7 +1229,9 @@ impl Interp {
                                                 Some(m) => m[(row0 + r) * w + xx],
                                                 None => 255,
                                             };
-                                            if c == 0 {
+                                            let ci =
+                                                shade_cov(c as u32, smask, (row0 + r) * w + xx, alpha);
+                                            if ci == 0 {
                                                 continue;
                                             }
                                             let rgb = Color {
@@ -1236,14 +1243,7 @@ impl Interp {
                                                 v: [c0[k], c1[k], c2[k], c3[k]],
                                             }
                                             .rgb();
-                                            let iv = (255 - c) as u32;
-                                            let ci = c as u32;
-                                            for ch in 0..3 {
-                                                let dst = band[b_rgb + xx * 3 + ch] as u32;
-                                                band[b_rgb + xx * 3 + ch] =
-                                                    ((dst * iv + rgb[ch] as u32 * ci + 127) / 255)
-                                                        as u8;
-                                            }
+                                            shade_blend(band, b_rgb + xx * 3, rgb, ci, blend, separable);
                                         }
                                     }
                                 }
@@ -1281,16 +1281,11 @@ impl Interp {
                                     Some(m) => m[(row0 + r) * w + xx],
                                     None => 255,
                                 };
-                                if c == 0 {
+                                let ci = shade_cov(c as u32, smask, (row0 + r) * w + xx, alpha);
+                                if ci == 0 {
                                     continue;
                                 }
-                                let iv = (255 - c) as u32;
-                                let ci = c as u32;
-                                for ch in 0..3 {
-                                    let dst = band[b_rgb + xx * 3 + ch] as u32;
-                                    band[b_rgb + xx * 3 + ch] =
-                                        ((dst * iv + rgb[ch] as u32 * ci + 127) / 255) as u8;
-                                }
+                                shade_blend(band, b_rgb + xx * 3, rgb, ci, blend, separable);
                             }
                         }
                     });
@@ -1331,16 +1326,11 @@ impl Interp {
                             Some(m) => m[(row0 + r) * w + x],
                             None => 255,
                         };
-                        if c == 0 {
+                        let ci = shade_cov(c as u32, smask, (row0 + r) * w + x, alpha);
+                        if ci == 0 {
                             continue;
                         }
-                        let iv = (255 - c) as u32;
-                        let ci = c as u32;
-                        for ch in 0..3 {
-                            let dst = band[b_rgb + x * 3 + ch] as u32;
-                            band[b_rgb + x * 3 + ch] =
-                                ((dst * iv + rgb[ch] as u32 * ci + 127) / 255) as u8;
-                        }
+                        shade_blend(band, b_rgb + x * 3, rgb, ci, blend, separable);
                     }
                 }
             }),
@@ -1409,6 +1399,11 @@ impl Interp {
             (0.0, 1.0)
         };
         let mask = self.clip_mask.as_ref();
+        // `gs` state a shading must respect: /SMask, `ca`, `BM`.
+        let smask = self.gs.smask.as_deref();
+        let alpha = self.gs.fill_alpha;
+        let blend = self.gs.blend;
+        let separable = crate::gstate::blend_separable(blend);
         row_bands(
             &mut out.data,
             py0,
@@ -1456,20 +1451,19 @@ impl Interp {
                             v: f2.eval(t, comps),
                         }
                         .rgb();
-                        let cov = match mask {
-                            Some(mm) => mm[(row0 + r) * w + x],
-                            None => 255,
-                        };
-                        if cov == 0 {
+                        let ci = shade_cov(
+                            match mask {
+                                Some(mm) => mm[(row0 + r) * w + x],
+                                None => 255,
+                            } as u32,
+                            smask,
+                            (row0 + r) * w + x,
+                            alpha,
+                        );
+                        if ci == 0 {
                             continue;
                         }
-                        let iv = (255 - cov) as u32;
-                        let ci = cov as u32;
-                        for ch in 0..3 {
-                            let dst = band[b_rgb + x * 3 + ch] as u32;
-                            band[b_rgb + x * 3 + ch] =
-                                ((dst * iv + rgb[ch] as u32 * ci + 127) / 255) as u8;
-                        }
+                        shade_blend(band, b_rgb + x * 3, rgb, ci, blend, separable);
                     }
                 }
             }),
@@ -1505,6 +1499,11 @@ impl Interp {
         }
         let colors = &mesh.colors;
         let mask = self.clip_mask.as_deref();
+        // `gs` state a shading must respect: /SMask, `ca`, `BM`.
+        let smask = self.gs.smask.as_deref();
+        let alpha = self.gs.fill_alpha;
+        let blend = self.gs.blend;
+        let separable = crate::gstate::blend_separable(blend);
         let sw = 3 * w;
         // Painter's order: the lattice folds on itself (the monster's warp
         // makes ~half the Jacobian negative), so overlapping triangles must
@@ -1519,8 +1518,14 @@ impl Interp {
                 let c = (i + 1) * vpr + j;
                 let d = c + 1;
                 // Each lattice cell splits into triangles (a,b,c) and (b,d,c).
-                Self::mesh_paint(&dxs, &dys, colors, a, b, c, out, w, h, mask, sw);
-                Self::mesh_paint(&dxs, &dys, colors, b, d, c, out, w, h, mask, sw);
+                Self::mesh_paint(
+                    &dxs, &dys, colors, a, b, c, out, w, h, mask, smask, alpha, blend, separable,
+                    sw,
+                );
+                Self::mesh_paint(
+                    &dxs, &dys, colors, b, d, c, out, w, h, mask, smask, alpha, blend, separable,
+                    sw,
+                );
             }
         }
     }
@@ -1541,6 +1546,10 @@ impl Interp {
         w: usize,
         h: usize,
         mask: Option<&[u8]>,
+        smask: Option<&[u8]>,
+        alpha: f64,
+        blend: u8,
+        separable: bool,
         sw: usize,
     ) {
         let ax = dxs[t0] as f64;
@@ -1598,16 +1607,26 @@ impl Interp {
                 if mc <= 0.0 {
                     continue;
                 }
-                let ci = ((inside as f32 / 4.0) * mc * 255.0) as u32;
+                // Fractional coverage × /SMask × `ca` (the gs the `sh` runs
+                // under), then blend over the destination.
+                let mut cf = (inside as f32 / 4.0) * mc;
+                if let Some(sm) = smask {
+                    cf *= sm[idx] as f32 / 255.0;
+                }
+                cf *= alpha as f32;
+                let ci = (cf * 255.0) as u32;
                 if ci == 0 {
                     continue;
                 }
-                let iv = 255 - ci;
                 let base = py * sw + px * 3;
-                for (ch, v) in [ar, ag, ab].iter().enumerate() {
-                    let dst = out.data[base + ch] as u32;
-                    out.data[base + ch] = ((dst * iv + *v * ci + 127) / 255) as u8;
-                }
+                shade_blend(
+                    &mut out.data,
+                    base,
+                    [ar as u8, ag as u8, ab as u8],
+                    ci,
+                    blend,
+                    separable,
+                );
             }
         }
     }
@@ -1697,6 +1716,11 @@ impl Interp {
             (0.0, 1.0)
         };
         let mask = self.clip_mask.as_ref();
+        // `gs` state a shading must respect: /SMask, `ca`, `BM`.
+        let smask = self.gs.smask.as_deref();
+        let alpha = self.gs.fill_alpha;
+        let blend = self.gs.blend;
+        let separable = crate::gstate::blend_separable(blend);
         row_bands(
             &mut out.data,
             py0,
@@ -1763,20 +1787,19 @@ impl Interp {
                             v: f2.eval(t, comps),
                         }
                         .rgb();
-                        let cov = match mask {
-                            Some(mm) => mm[(row0 + r) * w + x],
-                            None => 255,
-                        };
-                        if cov == 0 {
+                        let ci = shade_cov(
+                            match mask {
+                                Some(mm) => mm[(row0 + r) * w + x],
+                                None => 255,
+                            } as u32,
+                            smask,
+                            (row0 + r) * w + x,
+                            alpha,
+                        );
+                        if ci == 0 {
                             continue;
                         }
-                        let iv = (255 - cov) as u32;
-                        let ci = cov as u32;
-                        for ch in 0..3 {
-                            let dst = band[b_rgb + x * 3 + ch] as u32;
-                            band[b_rgb + x * 3 + ch] =
-                                ((dst * iv + rgb[ch] as u32 * ci + 127) / 255) as u8;
-                        }
+                        shade_blend(band, b_rgb + x * 3, rgb, ci, blend, separable);
                     }
                 }
             }),
@@ -2413,6 +2436,55 @@ fn invert_ctm(m: Ctm) -> Option<Ctm> {
     ]))
 }
 
+/// Effective coverage for a shading pixel: clip coverage × `/SMask`
+/// luminosity × `ca`. Shadings composite like any other paint (ISO
+/// 32000-1 §8.6.4/§8.7.1): `ca`, `BM` and `/SMask` all apply to `sh`.
+#[inline]
+fn shade_cov(c0: u32, smask: Option<&[u8]>, idx: usize, alpha: f64) -> u32 {
+    let mut c = c0;
+    if let Some(sm) = smask {
+        c = (c * sm[idx] as u32) / 255;
+    }
+    if alpha < 1.0 {
+        c = ((c as f64) * alpha).round().clamp(0.0, 255.0) as u32;
+    }
+    c
+}
+
+/// Blend `src` (0..255 per channel) over `band[base..base+3]` with source
+/// coverage `ci` (0..=255) under blend mode `blend`. Same integer rounding
+/// as the path compositor: `(dst·iv + b·ci + 127)/255`.
+#[inline]
+fn shade_blend(band: &mut [u8], base: usize, src: [u8; 3], ci: u32, blend: u8, separable: bool) {
+    let iv = 255 - ci;
+    // Non-separable modes blend the whole color at once.
+    let nonsep = if separable {
+        None
+    } else {
+        Some(blend_nonsep(
+            blend,
+            [
+                band[base] as f64 / 255.0,
+                band[base + 1] as f64 / 255.0,
+                band[base + 2] as f64 / 255.0,
+            ],
+            [
+                src[0] as f64 / 255.0,
+                src[1] as f64 / 255.0,
+                src[2] as f64 / 255.0,
+            ],
+        ))
+    };
+    for ch in 0..3 {
+        let dst = band[base + ch] as u32;
+        let b = match nonsep {
+            Some(nr) => (nr[ch].clamp(0.0, 1.0) * 255.0).round() as u32,
+            None => blend_channel(blend, dst, src[ch] as u32),
+        };
+        band[base + ch] = ((dst * iv + b * ci + 127) / 255) as u8;
+    }
+}
+
 /// Separable blend function B(Cb, Cs) for a blend-mode id, returned in 0..255.
 /// `cb` is the backdrop, `cs` the source; Normal returns the source unchanged.
 /// The non-separable modes (and SoftLight) never reach here — `op_gs` rejects
@@ -2993,6 +3065,151 @@ mod tests {
             "transparent mask: vanishes"
         );
         assert_eq!(img.pixel(15, 5), [0, 0, 0], "opaque mask: black survives");
+    }
+
+    #[test]
+    fn sh_type1_respects_fill_alpha() {
+        // `ca 0.5` under a type-1 shading: green at half alpha over white
+        // lands at R/B ~127, G saturates (source is pure green).
+        let sh = sh_test_shading("pop pop 0 1 0", &[0.0, 20.0, 0.0, 20.0], [false, false]);
+        let g = crate::gstate::ExtGState {
+            name: b"A".to_vec(),
+            fill_alpha: 0.5,
+            fill_alpha_set: true,
+            stroke_alpha: 1.0,
+            stroke_alpha_set: false,
+            bm: crate::gstate::BM_NORMAL,
+            smask: None,
+        };
+        let img = Interp::with_shadings(20, 20, &[sh])
+            .with_gstates(vec![g])
+            .run(b"/A gs /Sh sh")
+            .expect("run");
+        let p = img.pixel(5, 5);
+        assert!((p[0] as i32 - 127).abs() <= 1, "got {p:?}");
+        assert_eq!(p[1], 255);
+        assert!((p[2] as i32 - 127).abs() <= 1, "got {p:?}");
+    }
+
+    #[test]
+    fn sh_type1_respects_blend_mode() {
+        // /BM /Screen under a type-1 shading: mid-gray source over a
+        // mid-gray backdrop lifts each channel to ~192 (Normal would
+        // leave it at 128).
+        let sh = sh_test_shading(
+            "pop pop 0.5 0.5 0.5",
+            &[0.0, 20.0, 0.0, 20.0],
+            [false, false],
+        );
+        let g = crate::gstate::ExtGState {
+            name: b"S".to_vec(),
+            fill_alpha: 1.0,
+            fill_alpha_set: false,
+            stroke_alpha: 1.0,
+            stroke_alpha_set: false,
+            bm: crate::gstate::BM_SCREEN,
+            smask: None,
+        };
+        let img = Interp::with_shadings(20, 20, &[sh])
+            .with_gstates(vec![g])
+            .run(b"0.5 g 0 0 20 20 re f /S gs /Sh sh")
+            .expect("run");
+        let p = img.pixel(5, 5);
+        for (ch, v) in p.iter().enumerate() {
+            assert!((*v as i32 - 192).abs() <= 2, "channel {ch} got {p:?}");
+        }
+    }
+
+    #[test]
+    fn sh_mesh_respects_fill_alpha() {
+        // The same 2x2 red lattice as sh_mesh_uniform_lattice_paints under
+        // `ca 0.5`: the interior composites at half coverage (G/B ~128).
+        let sh = crate::shade::Shading {
+            name: b"Sh".to_vec(),
+            stype: 5,
+            comps: 3,
+            domain: Vec::new(),
+            coords: Vec::new(),
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            bbox: None,
+            extend: [false, false],
+            func: None,
+            mesh: Some(Arc::new(crate::shade::MeshData {
+                verts_per_row: 2,
+                coords: vec![(0.0, 0.0), (10.0, 0.0), (0.0, 10.0), (10.0, 10.0)],
+                colors: vec![[255, 0, 0]; 4],
+            })),
+        };
+        let g = crate::gstate::ExtGState {
+            name: b"A".to_vec(),
+            fill_alpha: 0.5,
+            fill_alpha_set: true,
+            stroke_alpha: 1.0,
+            stroke_alpha_set: false,
+            bm: crate::gstate::BM_NORMAL,
+            smask: None,
+        };
+        let img = Interp::with_shadings(20, 20, &[sh])
+            .with_gstates(vec![g])
+            .run(b"/A gs /Sh sh")
+            .expect("run");
+        let p = img.pixel(5, 5);
+        assert_eq!(p[0], 255);
+        assert!((p[1] as i32 - 128).abs() <= 2, "got {p:?}");
+        assert!((p[2] as i32 - 128).abs() <= 2, "got {p:?}");
+        assert_eq!(img.pixel(15, 15), [255, 255, 255]);
+    }
+
+    #[test]
+    fn sh_mesh_respects_smask() {
+        // A full-page red mesh under a luminosity mask that paints black
+        // (transparent) over x∈[0,10): the left half stays white, the right
+        // half paints red. (The malla monster's second-mesh case.)
+        let form = crate::xobject::XObject {
+            name: Vec::new(),
+            content: b"0 g 0 0 10 20 re f".to_vec(),
+            bbox: [0.0, 0.0, 20.0, 20.0],
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        };
+        let g = crate::gstate::ExtGState {
+            name: b"M".to_vec(),
+            fill_alpha: 1.0,
+            fill_alpha_set: false,
+            stroke_alpha: 1.0,
+            stroke_alpha_set: false,
+            bm: crate::gstate::BM_NORMAL,
+            smask: Some(crate::gstate::SoftMask {
+                g: 0,
+                s: 0,
+                form: Some(form),
+            }),
+        };
+        let sh = crate::shade::Shading {
+            name: b"Sh".to_vec(),
+            stype: 5,
+            comps: 3,
+            domain: Vec::new(),
+            coords: Vec::new(),
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            bbox: None,
+            extend: [false, false],
+            func: None,
+            mesh: Some(Arc::new(crate::shade::MeshData {
+                verts_per_row: 2,
+                coords: vec![(0.0, 0.0), (20.0, 0.0), (0.0, 20.0), (20.0, 20.0)],
+                colors: vec![[255, 0, 0]; 4],
+            })),
+        };
+        let img = Interp::with_shadings(20, 20, &[sh])
+            .with_gstates(vec![g])
+            .run(b"/M gs /Sh sh")
+            .expect("run");
+        assert_eq!(
+            img.pixel(5, 5),
+            [255, 255, 255],
+            "transparent half: vanishes"
+        );
+        assert_eq!(img.pixel(15, 5), [255, 0, 0], "opaque half: red survives");
     }
 
     #[test]
