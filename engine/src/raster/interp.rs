@@ -17,8 +17,10 @@ use crate::gstate::{ExtGState, BM_NORMAL};
 use crate::lex::{Parser, Val};
 use crate::shade::{ShadeFunc, Shading};
 use crate::xobject::{ImageX, XObject};
+use ab_glyph_rasterizer::{point as rpoint, Point as RPoint, Rasterizer};
 use fearless_simd::{f64x4, SimdBase};
 use flate2::read::ZlibDecoder;
+use owned_ttf_parser::OutlineBuilder;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -58,6 +60,86 @@ impl Ctm {
     pub fn scale(&self) -> f64 {
         let [a, b, c, d, ..] = self.0;
         (((a * a + b * b) + (c * c + d * d)) / 2.0).sqrt()
+    }
+}
+
+/// One transformed glyph-outline segment, in device space.
+enum GSeg {
+    Line(RPoint, RPoint),
+    Quad(RPoint, RPoint, RPoint),
+    Cubic(RPoint, RPoint, RPoint, RPoint),
+}
+
+/// Collects a glyph's outline: maps font-space points to device space by
+/// applying, in order, the font->text scale, the text-space rise, the text
+/// matrix `Tm` and the page CTM (each a plain point map — composing them with
+/// `Ctm::then` inverted the translation), and tracks the device bbox.
+struct GlyphCollect {
+    scale: Ctm,
+    rise: Ctm,
+    tm: Ctm,
+    ctm: Ctm,
+    segs: Vec<GSeg>,
+    cur: RPoint,
+    start: RPoint,
+    minx: f64,
+    miny: f64,
+    maxx: f64,
+    maxy: f64,
+}
+
+impl GlyphCollect {
+    fn pt(&self, x: f64, y: f64) -> RPoint {
+        let p = self.scale.apply(x, y);
+        let p = self.rise.apply(p.x, p.y);
+        let p = self.tm.apply(p.x, p.y);
+        let p = self.ctm.apply(p.x, p.y);
+        rpoint(p.x as f32, p.y as f32)
+    }
+    fn track(&mut self, p: RPoint) {
+        self.minx = self.minx.min(p.x as f64);
+        self.maxx = self.maxx.max(p.x as f64);
+        self.miny = self.miny.min(p.y as f64);
+        self.maxy = self.maxy.max(p.y as f64);
+    }
+}
+
+impl OutlineBuilder for GlyphCollect {
+    fn move_to(&mut self, x: f32, y: f32) {
+        let p = self.pt(x as f64, y as f64);
+        self.cur = p;
+        self.start = p;
+        self.track(p);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        let p = self.pt(x as f64, y as f64);
+        self.segs.push(GSeg::Line(self.cur, p));
+        self.cur = p;
+        self.track(p);
+    }
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        let c = self.pt(cx as f64, cy as f64);
+        let p = self.pt(x as f64, y as f64);
+        self.segs.push(GSeg::Quad(self.cur, c, p));
+        self.cur = p;
+        self.track(c);
+        self.track(p);
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        let c1 = self.pt(x1 as f64, y1 as f64);
+        let c2 = self.pt(x2 as f64, y2 as f64);
+        let p = self.pt(x as f64, y as f64);
+        self.segs.push(GSeg::Cubic(self.cur, c1, c2, p));
+        self.cur = p;
+        self.track(c1);
+        self.track(c2);
+        self.track(p);
+    }
+    fn close(&mut self) {
+        if self.cur != self.start {
+            self.segs.push(GSeg::Line(self.cur, self.start));
+        }
+        self.cur = self.start;
     }
 }
 
@@ -115,6 +197,19 @@ struct GState {
     /// Rendered soft-mask luminosity (page-sized w*h), set by `gs` when the
     /// ExtGState carries a `/SMask`. None = no soft mask.
     smask: Option<Arc<[u8]>>,
+    /// Text state (ISO 32000-1 §9.4): text/line matrices, font size, current
+    /// font, char/word spacing, horizontal scale, leading, rise, render mode.
+    /// Part of the graphics state, so `q`/`Q` save and restore it.
+    tm: Ctm,
+    tlm: Ctm,
+    tfs: f64,
+    font: Option<Arc<crate::font::Font>>,
+    tc: f64,
+    tw: f64,
+    tz: f64,
+    tl: f64,
+    ts: f64,
+    tr: i64,
 }
 
 impl Default for GState {
@@ -141,6 +236,16 @@ impl Default for GState {
             stroke_alpha: 1.0,
             blend: BM_NORMAL,
             smask: None,
+            tm: Ctm::ID,
+            tlm: Ctm::ID,
+            tfs: 1.0,
+            font: None,
+            tc: 0.0,
+            tw: 0.0,
+            tz: 100.0,
+            tl: 0.0,
+            ts: 0.0,
+            tr: 0,
         }
     }
 }
@@ -301,6 +406,8 @@ pub struct Interp {
     image_path: Option<PathBuf>,
     /// The page's resolved ExtGState entries (`gs` looks them up by name).
     gstates: Vec<ExtGState>,
+    /// The page's resolved embedded fonts (`Tf` looks them up by name).
+    fonts: Arc<Vec<(Vec<u8>, Arc<crate::font::Font>)>>,
     /// Current Form-XObject `Do` recursion depth (capped, see `XOBJ_DEPTH_CAP`).
     xobj_depth: usize,
     /// First hard failure (unsupported shading): `run` propagates it so the
@@ -326,6 +433,7 @@ impl Interp {
             images: Arc::new(Vec::new()),
             image_path: None,
             gstates: Vec::new(),
+            fonts: Arc::new(Vec::new()),
             xobj_depth: 0,
             err: None,
         }
@@ -371,6 +479,12 @@ impl Interp {
     /// Attach the page's resolved ExtGState entries for the `gs` operator.
     pub fn with_gstates(mut self, gstates: Vec<ExtGState>) -> Self {
         self.gstates = gstates;
+        self
+    }
+
+    /// Attach the page's resolved embedded fonts for the `Tf` operator.
+    pub fn with_fonts(mut self, fonts: Vec<(Vec<u8>, crate::font::Font)>) -> Self {
+        self.fonts = Arc::new(fonts.into_iter().map(|(n, f)| (n, Arc::new(f))).collect());
         self
     }
 
@@ -683,13 +797,88 @@ impl Interp {
                     self.gs.fill = color;
                 }
             }
-            // Operators the v1 engine does not paint (text, inline images,
-            // XObjects, transparency): hard error so the caller falls back to
-            // MuPDF instead of rendering a blank page. Marked-content
-            // operators (BMC/BDC/EMC/BX/EX/MP/DP) are NOT here: they never
-            // paint, so skipping them is safe (the Pluma interleaves them).
-            b"BT" | b"ET" | b"Tf" | b"Td" | b"TD" | b"Tm" | b"T*" | b"Tj" | b"TJ" | b"'"
-            | b"\"" | b"BI" | b"ID" | b"EI" => self.unsupported(op),
+            // Inline images are not painted (v1): hard error so the caller
+            // falls back to MuPDF. Marked-content operators (BMC/BDC/EMC/BX/
+            // EX/MP/DP) are NOT here: they never paint, so skipping them is
+            // safe (the Pluma interleaves them).
+            b"BI" | b"ID" | b"EI" => self.unsupported(op),
+            // Text (ISO 32000-1 §9.4). Render mode other than fill (0) falls
+            // back to MuPDF.
+            b"BT" => {
+                self.gs.tm = Ctm::ID;
+                self.gs.tlm = Ctm::ID;
+            }
+            b"ET" => {}
+            b"Tf" => self.op_tf(args),
+            b"Td" => self.op_td(args, false),
+            b"TD" => self.op_td(args, true),
+            b"Tm" => {
+                if let Some([a, b, c, d, e, f]) = self.nums(args, 6) {
+                    let m = Ctm([a, b, c, d, e, f]);
+                    self.gs.tlm = m;
+                    self.gs.tm = m;
+                }
+            }
+            b"T*" => {
+                let mv = Ctm([1.0, 0.0, 0.0, 1.0, 0.0, -self.gs.tl]);
+                self.gs.tlm = self.gs.tlm.then(mv);
+                self.gs.tm = self.gs.tlm;
+            }
+            b"Tc" => {
+                if let Some(v) = self.num(args, 0) {
+                    self.gs.tc = v;
+                }
+            }
+            b"Tw" => {
+                if let Some(v) = self.num(args, 0) {
+                    self.gs.tw = v;
+                }
+            }
+            b"Tz" => {
+                if let Some(v) = self.num(args, 0) {
+                    self.gs.tz = v;
+                }
+            }
+            b"TL" => {
+                if let Some(v) = self.num(args, 0) {
+                    self.gs.tl = v;
+                }
+            }
+            b"Ts" => {
+                if let Some(v) = self.num(args, 0) {
+                    self.gs.ts = v;
+                }
+            }
+            b"Tr" => {
+                self.gs.tr = args.first().and_then(Val::as_i64).unwrap_or(0);
+                if self.gs.tr != 0 {
+                    self.unsupported(b"Tr");
+                }
+            }
+            b"Tj" => self.op_show(args, out, ga, false),
+            b"TJ" => self.op_show(args, out, ga, true),
+            b"'" => {
+                let mv = Ctm([1.0, 0.0, 0.0, 1.0, 0.0, -self.gs.tl]);
+                self.gs.tlm = self.gs.tlm.then(mv);
+                self.gs.tm = self.gs.tlm;
+                self.op_show(args, out, ga, false);
+            }
+            b"\"" => {
+                if args.len() < 3 {
+                    self.unsupported(b"\"");
+                    return;
+                }
+                if let Some(v) = self.num(args, 0) {
+                    self.gs.tw = v;
+                }
+                if let Some(v) = self.num(args, 1) {
+                    self.gs.tc = v;
+                }
+                let mv = Ctm([1.0, 0.0, 0.0, 1.0, 0.0, -self.gs.tl]);
+                self.gs.tlm = self.gs.tlm.then(mv);
+                self.gs.tm = self.gs.tlm;
+                self.op_show(&args[2..], out, ga, false);
+            }
             b"gs" => self.op_gs(args),
             b"Do" => self.op_do(args, out, ga),
             b"sh" => self.op_sh(args, out, ga),
@@ -785,6 +974,7 @@ impl Interp {
             images: Arc::new(xo.images.clone()),
             image_path: self.image_path.clone(),
             gstates: xo.gstates.clone(),
+            fonts: self.fonts.clone(),
             xobj_depth: 0,
             err: None,
         };
@@ -879,6 +1069,7 @@ impl Interp {
                 images: Arc::new(xo.images.clone()),
                 image_path: self.image_path.clone(),
                 gstates: xo.gstates.clone(),
+                fonts: self.fonts.clone(),
                 xobj_depth: self.xobj_depth + 1,
                 err: None,
             };
@@ -964,6 +1155,7 @@ impl Interp {
             images: Arc::new(xo.images.clone()),
             image_path: self.image_path.clone(),
             gstates: xo.gstates.clone(),
+            fonts: self.fonts.clone(),
             xobj_depth: self.xobj_depth + 1,
             err: None,
         };
@@ -1838,6 +2030,206 @@ impl Interp {
                 }
             }),
         );
+    }
+
+    // ---- Text (ISO 32000-1 §9.4) ------------------------------------------
+
+    /// `Tf`: set the current font (by resource name) and size. A name the
+    /// engine did not resolve (base-14 / non-embedded) errors so the caller
+    /// falls back to MuPDF.
+    fn op_tf(&mut self, args: &[Val]) {
+        let Some(Val::Name(name)) = args.first() else {
+            self.unsupported(b"Tf");
+            return;
+        };
+        let name: &[u8] = name;
+        let Some((_, font)) = self.fonts.iter().find(|(n, _)| n.as_slice() == name) else {
+            self.unsupported(b"Tf");
+            return;
+        };
+        let font = font.clone();
+        self.gs.font = Some(font);
+        if let Some(sz) = args.get(1).and_then(Val::as_f64) {
+            self.gs.tfs = sz;
+        }
+    }
+
+    /// `Td` / `TD`: move the line matrix by (tx, ty). `TD` also sets the
+    /// leading to -ty.
+    fn op_td(&mut self, args: &[Val], set_tl: bool) {
+        let (Some(tx), Some(ty)) = (self.num(args, 0), self.num(args, 1)) else {
+            return;
+        };
+        if set_tl {
+            self.gs.tl = -ty;
+        }
+        let mv = Ctm([1.0, 0.0, 0.0, 1.0, tx, ty]);
+        self.gs.tlm = self.gs.tlm.then(mv);
+        self.gs.tm = self.gs.tlm;
+    }
+
+    /// `Tj` / `TJ` / `'` / `"`: show a string (or array), rasterising each
+    /// glyph and advancing the text matrix. `array` marks `TJ`, whose numbers
+    /// are kerning displacements in text space (1/1000 em, negative = tighter).
+    fn op_show(&mut self, args: &[Val], out: &mut Rgb, mut ga: Option<&mut [u8]>, array: bool) {
+        let Some(font) = self.gs.font.clone() else {
+            self.unsupported(b"Tf");
+            return;
+        };
+        if self.gs.tr != 0 {
+            self.unsupported(b"Tr");
+            return;
+        }
+        let items: Vec<Val> = match args.first() {
+            Some(Val::Str(s)) if !array => vec![Val::Str(s.clone())],
+            Some(Val::Array(a)) if array => a.clone(),
+            _ => {
+                self.unsupported(if array { b"TJ" } else { b"Tj" });
+                return;
+            }
+        };
+        for it in &items {
+            match it {
+                Val::Str(s) => {
+                    for &b in s.iter() {
+                        let Some(gid) = font.glyph(b as u32) else {
+                            continue; // unmapped code: no paint, no advance
+                        };
+                        self.show_glyph(&font, gid, out, ga.as_deref_mut());
+                        self.advance_tm(&font, gid);
+                    }
+                }
+                _ => {
+                    if let Some(n) = it.as_f64() {
+                        let disp = -n / 1000.0 * self.gs.tfs;
+                        let mv = Ctm([1.0, 0.0, 0.0, 1.0, disp, 0.0]);
+                        self.gs.tm = mv.then(self.gs.tm);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Advance the text matrix by one glyph's width (+ char spacing, × Tz).
+    fn advance_tm(&mut self, font: &Arc<crate::font::Font>, gid: owned_ttf_parser::GlyphId) {
+        let upem = font.upem();
+        if upem <= 0.0 {
+            return;
+        }
+        let disp = font.advance(gid) / upem * self.gs.tfs * (self.gs.tz / 100.0) + self.gs.tc;
+        let mv = Ctm([1.0, 0.0, 0.0, 1.0, disp, 0.0]);
+        self.gs.tm = mv.then(self.gs.tm);
+    }
+
+    /// Rasterise one glyph at the current text matrix and composite it under
+    /// the current graphics state (fill colour, `ca`, /BM, /SMask, clip).
+    fn show_glyph(
+        &self,
+        font: &Arc<crate::font::Font>,
+        gid: owned_ttf_parser::GlyphId,
+        out: &mut Rgb,
+        mut ga: Option<&mut [u8]>,
+    ) {
+        let upem = font.upem();
+        if upem <= 0.0 {
+            return;
+        }
+        let tfs = self.gs.tfs;
+        let sx = tfs / upem * (self.gs.tz / 100.0);
+        let sy = tfs / upem;
+        let mut col = GlyphCollect {
+            scale: Ctm([sx, 0.0, 0.0, sy, 0.0, 0.0]),
+            rise: Ctm([1.0, 0.0, 0.0, 1.0, 0.0, self.gs.ts]),
+            tm: self.gs.tm,
+            ctm: self.gs.ctm,
+            segs: Vec::new(),
+            cur: rpoint(0.0, 0.0),
+            start: rpoint(0.0, 0.0),
+            minx: f64::MAX,
+            miny: f64::MAX,
+            maxx: f64::MIN,
+            maxy: f64::MIN,
+        };
+        font.outline(gid, &mut col);
+        if col.segs.is_empty() || !col.minx.is_finite() || !col.maxx.is_finite() {
+            return; // no outline (e.g. a space) or degenerate transform
+        }
+        // Device bbox -> pixel grid (glyphs are small; refuse absurd sizes).
+        let ox = col.minx.floor();
+        let oy = col.miny.floor();
+        let gw = (col.maxx.ceil() - ox).max(0.0) as usize;
+        let gh = (col.maxy.ceil() - oy).max(0.0) as usize;
+        if gw == 0 || gh == 0 || gw > self.width as usize || gh > self.height as usize {
+            return;
+        }
+        let mut r = Rasterizer::new(gw, gh);
+        let (ox32, oy32) = (ox as f32, oy as f32);
+        let off = |p: RPoint| rpoint(p.x - ox32, p.y - oy32);
+        for s in &col.segs {
+            match s {
+                GSeg::Line(a, b) => {
+                    let (a, b) = (off(*a), off(*b));
+                    r.draw_line(a, b);
+                }
+                GSeg::Quad(a, b, c) => {
+                    let (a, b, c) = (off(*a), off(*b), off(*c));
+                    r.draw_quad(a, b, c);
+                }
+                GSeg::Cubic(a, b, c, d) => {
+                    let (a, b, c, d) = (off(*a), off(*b), off(*c), off(*d));
+                    r.draw_cubic(a, b, c, d);
+                }
+            }
+        }
+        // Coverage pixels -> page positions (clip to the page).
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let oxu = ox as usize;
+        let oyu = oy as usize;
+        let mut hits: Vec<(usize, usize, f32)> = Vec::new();
+        r.for_each_pixel(|idx, alpha| {
+            if alpha <= 0.0 {
+                return;
+            }
+            let px = oxu + idx % gw;
+            let py = oyu + idx / gw;
+            if px < w && py < h {
+                hits.push((px, py, alpha));
+            }
+        });
+        // Composite under the gs: fill colour × (glyph coverage × clip ×
+        // /SMask × ca), with the gs blend mode.
+        let fill = self.gs.fill.rgb();
+        let blend = self.gs.blend;
+        let separable = crate::gstate::blend_separable(blend);
+        let ca = self.gs.fill_alpha;
+        let smask = self.gs.smask.as_deref();
+        let clip = self.clip_mask.as_deref();
+        for (px, py, alpha) in hits {
+            let pidx = py * w + px;
+            let mut cf = alpha as f64;
+            if let Some(mm) = clip {
+                cf *= mm[pidx] as f64 / 255.0;
+            }
+            if let Some(sm) = smask {
+                cf *= sm[pidx] as f64 / 255.0;
+            }
+            cf *= ca;
+            let ci = (cf * 255.0).round().clamp(0.0, 255.0) as u32;
+            if ci == 0 {
+                continue;
+            }
+            composite_px(
+                &mut out.data,
+                pidx * 3,
+                ga.as_deref_mut(),
+                pidx,
+                fill,
+                ci,
+                blend,
+                separable,
+            );
+        }
     }
 
     fn nums2(&self, args: &[Val], n: usize) -> Option<[f64; 4]> {
@@ -3956,11 +4348,14 @@ mod tests {
 
     #[test]
     fn unsupported_operator_errors() {
-        // Text / XObject / transparency operators are a hard error (MuPDF
-        // fallback), never a silent blank page.
-        assert!(Interp::new(20, 20).run(b"BT ET").is_err());
+        // Operators the engine cannot paint are a hard error (MuPDF fallback),
+        // never a silent blank page.
         assert!(Interp::new(20, 20).run(b"/X Do").is_err());
         assert!(Interp::new(20, 20).run(b"gs").is_err());
+        // Inline images are still unsupported.
+        assert!(Interp::new(20, 20).run(b"BI ID EI").is_err());
+        // Text is supported, but `Tj` with no resolved font errors on `Tf`.
+        assert!(Interp::new(20, 20).run(b"BT (x) Tj ET").is_err());
         // Garbage tokens are still tolerated (skip, keep painting).
         assert!(Interp::new(20, 20).run(b"1 0 0 rg 0 0 5 5 re f @@").is_ok());
     }

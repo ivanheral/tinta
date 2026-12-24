@@ -282,6 +282,7 @@ impl PdfDoc {
         let xobjects = engine.page_xobjects(index as u64)?;
         let gstates = engine.page_gstates(index as u64)?;
         let images = engine.page_images(index as u64)?;
+        let fonts = engine.page_fonts(index as u64)?;
         // Pass the user→device matrix straight to the interpreter (no ASCII
         // `cm` serialization, no content-stream copy).
         let img =
@@ -289,6 +290,7 @@ impl PdfDoc {
                 .with_xobjects(xobjects)
                 .with_gstates(gstates)
                 .with_images(images)
+                .with_fonts(fonts)
                 .with_image_path(self.source.clone())
                 .run(&content)?;
         Ok((img.data, img.width, img.height))

@@ -17,6 +17,7 @@ pub mod content;
 pub mod decompress;
 pub mod error;
 pub mod file;
+pub mod font;
 pub mod gstate;
 pub mod lex;
 pub mod pages;
@@ -121,6 +122,16 @@ impl Doc {
         let store = self.store();
         let obj = pages::page_obj(&store, idx)?;
         gstate::page_gstates(&store, obj)
+    }
+
+    /// The page's `/Resources/Font` entries the engine can rasterise
+    /// (embedded TrueType subsets), as `(name, font)` pairs for `Tf`.
+    /// Base-14 / non-embedded fonts are omitted: `Tf` on them errors and the
+    /// caller falls back to MuPDF.
+    pub fn page_fonts(&self, idx: u64) -> Result<Vec<(Vec<u8>, font::Font)>> {
+        let store = self.store();
+        let obj = pages::page_obj(&store, idx)?;
+        font::page_fonts(&store, obj)
     }
 
     /// The page's `/Resources/XObject` entries of subtype `/Image` that the

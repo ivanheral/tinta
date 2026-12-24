@@ -3415,9 +3415,11 @@ dependencies = [
 name = "tinta-engine"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph_rasterizer",
  "fearless_simd",
  "flate2",
  "memmap2",
+ "owned_ttf_parser",
  "rayon",
 ]
 
