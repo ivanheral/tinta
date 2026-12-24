@@ -135,16 +135,26 @@ fn num_array_any(d: &Dict, key: &[u8]) -> Result<Vec<f64>> {
 }
 
 fn resolve_function(store: &Store, v: &Val) -> Result<Option<ShadeFunc>> {
-    // The function is a reference to a stream object.
+    // The function is a reference to a dict (types 1-3, no body) or a stream
+    // (type 4, program in the body).
     let obj = match v.as_ref() {
         Some((num, _)) => store
             .get(num)?
             .ok_or_else(|| Error("function object not in xref".to_string()))?,
         None => v.clone(),
     };
-    let Val::Stream { dict, data, .. } = &obj else {
-        return Err(Error("function is not a stream".into()));
-    };
+    let (dict, body): (&Dict, Option<&[u8]>);
+    match &obj {
+        Val::Dict(d) => {
+            dict = d;
+            body = None;
+        }
+        Val::Stream { dict: d, data, .. } => {
+            dict = d;
+            body = Some(data);
+        }
+        _ => return Err(Error("function is not a dict or stream".into())),
+    }
     let ftype = dict.get_int(b"FunctionType").unwrap_or(4);
     if ftype == 2 {
         // Exponential interpolation: C0 / C1 / N live in the dict (no stream
@@ -165,11 +175,12 @@ fn resolve_function(store: &Store, v: &Val) -> Result<Option<ShadeFunc>> {
     }
     // Type 4 PostScript: decompress the body and compile.
     let domain = dict_num_array(dict, b"Domain", 4)?;
-    if data.is_empty() {
+    let body = body.ok_or_else(|| Error("type 4 function has no stream body".into()))?;
+    if body.is_empty() {
         return Err(Error("function stream empty".into()));
     }
     // Filters: FlateDecode (and the `Fl` alias) only.
-    let mut data = data.to_vec();
+    let mut data = body.to_vec();
     if let Some(f) = dict.get(b"Filter") {
         let filters: Vec<Vec<u8>> = match f {
             Val::Name(n) => vec![n.as_ref().to_vec()],
