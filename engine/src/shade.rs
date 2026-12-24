@@ -403,8 +403,18 @@ fn parse_mesh(d: &Dict, inline: Option<&[u8]>, comps: usize) -> Result<MeshData>
     let mut coords: Vec<(f32, f32)> = Vec::new();
     let mut colors: Vec<[u8; 3]> = Vec::new();
     while vertex_bits > 0 && r.bits_left() >= vertex_bits {
-        let x = map_sample(r.read(bpc)?, bpc, decode_at(&decode, 0).0, decode_at(&decode, 0).1);
-        let y = map_sample(r.read(bpc)?, bpc, decode_at(&decode, 2).0, decode_at(&decode, 2).1);
+        let x = map_sample(
+            r.read(bpc)?,
+            bpc,
+            decode_at(&decode, 0).0,
+            decode_at(&decode, 0).1,
+        );
+        let y = map_sample(
+            r.read(bpc)?,
+            bpc,
+            decode_at(&decode, 2).0,
+            decode_at(&decode, 2).1,
+        );
         coords.push((x as f32, y as f32));
         let mut c = [0u8; 3];
         for (k, slot) in c.iter_mut().enumerate().take(comps.min(3)) {

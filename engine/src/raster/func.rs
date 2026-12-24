@@ -1018,7 +1018,10 @@ mod tests {
     #[test]
     fn copy_count_errors() {
         // The count is validated at eval time, not compile time.
-        assert!(Func4::new(b"1 2 5 copy", &[]).unwrap().eval(&[], 1).is_err());
+        assert!(Func4::new(b"1 2 5 copy", &[])
+            .unwrap()
+            .eval(&[], 1)
+            .is_err());
         assert!(Func4::new(b"1 -1 copy", &[]).unwrap().eval(&[], 1).is_err());
     }
 

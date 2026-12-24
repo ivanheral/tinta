@@ -79,7 +79,9 @@ pub fn page_images(store: &Store, page_obj: u32) -> Result<Vec<ImageX>> {
             _ => continue,
         }
         // Masks/groups/rotations are not this path.
-        if sdict.get(b"SMask").is_some() || sdict.get(b"Mask").is_some() || sdict.get(b"Group").is_some()
+        if sdict.get(b"SMask").is_some()
+            || sdict.get(b"Mask").is_some()
+            || sdict.get(b"Group").is_some()
         {
             continue;
         }
@@ -127,13 +129,9 @@ pub fn page_images(store: &Store, page_obj: u32) -> Result<Vec<ImageX>> {
         // /Decode: keep only when non-identity (painter fast-paths empty).
         let decode = num_array(sdict, b"Decode", 2 * comps as usize)?
             .filter(|d| {
-                d.iter().enumerate().any(|(i, v)| {
-                    if i % 2 == 0 {
-                        *v != 0.0
-                    } else {
-                        *v != 1.0
-                    }
-                })
+                d.iter()
+                    .enumerate()
+                    .any(|(i, v)| if i % 2 == 0 { *v != 0.0 } else { *v != 1.0 })
             })
             .unwrap_or_default();
         out.push(ImageX {

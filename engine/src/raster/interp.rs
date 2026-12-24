@@ -941,13 +941,15 @@ impl Interp {
             .collect();
         // Stream source from the file handle: the mmap'd bytes are never
         // touched, so a gigapixel image costs one row buffer of RSS.
-        let mut file =
-            std::fs::File::open(&path).map_err(|e| Error(format!("image open: {e}")))?;
+        let mut file = std::fs::File::open(&path).map_err(|e| Error(format!("image open: {e}")))?;
         file.seek(SeekFrom::Start(img.offset))
             .map_err(|e| Error(format!("image seek: {e}")))?;
         let limited = file.take(img.len);
         let mut src: Box<dyn Read> = if img.flate {
-            Box::new(ZlibDecoder::new(BufReader::with_capacity(64 * 1024, limited)))
+            Box::new(ZlibDecoder::new(BufReader::with_capacity(
+                64 * 1024,
+                limited,
+            )))
         } else {
             Box::new(BufReader::with_capacity(64 * 1024, limited))
         };
@@ -1032,11 +1034,7 @@ impl Interp {
                 if wgt <= 0.0 {
                     continue;
                 }
-                let src_row: &[f64] = if box_y {
-                    &ring[j % span_cap]
-                } else {
-                    &hrow
-                };
+                let src_row: &[f64] = if box_y { &ring[j % span_cap] } else { &hrow };
                 for (slot, v) in acc.iter_mut().zip(src_row.iter()) {
                     *slot += wgt * v;
                 }
@@ -2093,8 +2091,7 @@ impl Interp {
                                 Some(nr) => (nr[ch].clamp(0.0, 1.0) * 255.0).round() as u32,
                                 None => blend_channel(blend, dst, rgb[ch] as u32),
                             };
-                            band[b_rgb + x * 3 + ch] =
-                                ((dst * iv + b * ci + 127) / 255) as u8;
+                            band[b_rgb + x * 3 + ch] = ((dst * iv + b * ci + 127) / 255) as u8;
                         }
                     }
                 }
@@ -2329,8 +2326,7 @@ impl Interp {
                                 Some(nr) => (nr[ch].clamp(0.0, 1.0) * 255.0).round() as u32,
                                 None => blend_channel(blend, dst, rgb[ch] as u32),
                             };
-                            band[b_rgb + x * 3 + ch] =
-                                ((dst * iv + b * ci + 127) / 255) as u8;
+                            band[b_rgb + x * 3 + ch] = ((dst * iv + b * ci + 127) / 255) as u8;
                         }
                     }
                 }
@@ -2893,7 +2889,9 @@ mod tests {
                 colors: vec![[255, 0, 0]; 4],
             })),
         };
-        let img = Interp::with_shadings(20, 20, &[sh]).run(b"/Sh sh").expect("run");
+        let img = Interp::with_shadings(20, 20, &[sh])
+            .run(b"/Sh sh")
+            .expect("run");
         assert_eq!(img.pixel(5, 5), [255, 0, 0]);
         assert_eq!(img.pixel(15, 15), [255, 255, 255]);
     }
@@ -2989,7 +2987,11 @@ mod tests {
             .with_gstates(vec![g])
             .run(b"/M gs 0 0 20 20 re f")
             .expect("run");
-        assert_eq!(img.pixel(5, 5), [255, 255, 255], "transparent mask: vanishes");
+        assert_eq!(
+            img.pixel(5, 5),
+            [255, 255, 255],
+            "transparent mask: vanishes"
+        );
         assert_eq!(img.pixel(15, 5), [0, 0, 0], "opaque mask: black survives");
     }
 
