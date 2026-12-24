@@ -434,12 +434,8 @@ fn parse_mesh(d: &Dict, inline: Option<&[u8]>, comps: usize) -> Result<MeshData>
     })
 }
 
-/// Resolve a page's `/Resources/Shading` dictionary (with `/Parent`
-/// inheritance) into compiled specs. `page_obj` is the page's object number.
-pub fn page_shadings(store: &Store, page_obj: u32) -> Result<Vec<Shading>> {
-    let Some(res) = inherit(store, page_obj, b"Resources")? else {
-        return Ok(Vec::new());
-    };
+/// Resolve a `/Resources/Shading` dictionary into compiled specs.
+pub fn shadings_from_res(store: &Store, res: &Val) -> Result<Vec<Shading>> {
     let Some(dict) = res
         .as_dict()
         .and_then(|d| d.get(b"Shading"))
@@ -459,4 +455,13 @@ pub fn page_shadings(store: &Store, page_obj: u32) -> Result<Vec<Shading>> {
         out.push(shading_from_dict(store, name.as_ref().to_vec(), &obj)?);
     }
     Ok(out)
+}
+
+/// Resolve a page's `/Resources/Shading` dictionary (with `/Parent`
+/// inheritance) into compiled specs. `page_obj` is the page's object number.
+pub fn page_shadings(store: &Store, page_obj: u32) -> Result<Vec<Shading>> {
+    let Some(res) = inherit(store, page_obj, b"Resources")? else {
+        return Ok(Vec::new());
+    };
+    shadings_from_res(store, &res)
 }

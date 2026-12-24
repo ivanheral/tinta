@@ -137,12 +137,9 @@ fn gstate_from_dict(name: Vec<u8>, d: &Dict) -> ExtGState {
     }
 }
 
-/// Resolve a page's `/Resources/ExtGState` dictionary (with `/Parent`
-/// inheritance) into compiled specs. `page_obj` is the page's object number.
-pub fn page_gstates(store: &Store, page_obj: u32) -> Result<Vec<ExtGState>> {
-    let Some(res) = inherit(store, page_obj, b"Resources")? else {
-        return Ok(Vec::new());
-    };
+/// Resolve a `/Resources/ExtGState` dictionary into compiled specs. `depth`
+/// caps the `/SMask /G` source recursion (see `xobject::resolve_form`).
+pub fn gstates_from_res(store: &Store, res: &Val, depth: usize) -> Result<Vec<ExtGState>> {
     let Some(dict) = res
         .as_dict()
         .and_then(|d| d.get(b"ExtGState"))
@@ -165,9 +162,20 @@ pub fn page_gstates(store: &Store, page_obj: u32) -> Result<Vec<ExtGState>> {
         let mut es = gstate_from_dict(name.as_ref().to_vec(), d);
         // Resolve the /SMask /G source now (it is an object reference, not a name).
         if let Some(sm) = es.smask.as_mut() {
-            sm.form = crate::xobject::resolve_form(store, sm.g).ok().flatten();
+            sm.form = crate::xobject::resolve_form_at(store, sm.g, depth + 1)
+                .ok()
+                .flatten();
         }
         out.push(es);
     }
     Ok(out)
+}
+
+/// Resolve a page's `/Resources/ExtGState` dictionary (with `/Parent`
+/// inheritance) into compiled specs. `page_obj` is the page's object number.
+pub fn page_gstates(store: &Store, page_obj: u32) -> Result<Vec<ExtGState>> {
+    let Some(res) = inherit(store, page_obj, b"Resources")? else {
+        return Ok(Vec::new());
+    };
+    gstates_from_res(store, &res, 0)
 }

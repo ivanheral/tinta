@@ -7,10 +7,19 @@
 
 use crate::decompress::{self, STREAM_BUDGET};
 use crate::error::{Error, Result};
+use crate::gstate::ExtGState;
 use crate::lex::{Dict, Val};
 use crate::pages::inherit;
+use crate::shade::Shading;
 use crate::store::Store;
 use crate::xref::Entry;
+use std::collections::HashSet;
+
+/// Cap on recursive `/Resources` resolution of nested Form XObjects: a
+/// pathological chain (or a cycle the visited-set misses) stops here with
+/// empty resources, so `Do` on the missing name errors and the caller falls
+/// back to MuPDF instead of overflowing the stack.
+const RES_DEPTH_CAP: usize = 32;
 
 /// One resolved `/XObject` entry (subtype `/Form`, no `/Group`).
 #[derive(Clone, Debug)]
@@ -22,6 +31,16 @@ pub struct XObject {
     pub bbox: [f64; 4],
     /// `/Matrix` (identity when absent).
     pub matrix: [f64; 6],
+    /// The Form's OWN `/Resources/XObject` entries (recursive, cycle-guarded):
+    /// a Form's content resolves names against its own resources, never the
+    /// caller's (ISO 32000-1 §8.8 — inheritance is a Pages-only mechanism).
+    pub xobjects: Vec<XObject>,
+    /// The Form's own `/Resources/ExtGState` entries.
+    pub gstates: Vec<ExtGState>,
+    /// The Form's own `/Resources/Shading` entries.
+    pub shadings: Vec<Shading>,
+    /// The Form's own `/Resources/XObject` image entries.
+    pub images: Vec<ImageX>,
 }
 
 /// One resolved `/XObject` entry of subtype `/Image` that the engine can
@@ -47,14 +66,11 @@ pub struct ImageX {
     pub len: u64,
 }
 
-/// Resolve a page's `/Resources/XObject` entries of subtype `/Image` that the
+/// Resolve a `/Resources/XObject` dictionary's `/Image` entries that the
 /// engine can stream-paint: DeviceRGB/DeviceGray, 8 bpc, raw or single-stage
 /// Flate, no `/SMask`/`/Mask`/`/Group`, identity `/Matrix`, normal (file
 /// resident) objects. Everything else is skipped so `Do` falls back to MuPDF.
-pub fn page_images(store: &Store, page_obj: u32) -> Result<Vec<ImageX>> {
-    let Some(res) = inherit(store, page_obj, b"Resources")? else {
-        return Ok(Vec::new());
-    };
+pub fn images_from_res(store: &Store, res: &Val) -> Result<Vec<ImageX>> {
     let Some(dict) = res
         .as_dict()
         .and_then(|d| d.get(b"XObject"))
@@ -152,6 +168,15 @@ pub fn page_images(store: &Store, page_obj: u32) -> Result<Vec<ImageX>> {
     Ok(out)
 }
 
+/// Resolve a page's `/Resources/XObject` image entries (with `/Parent`
+/// inheritance). `page_obj` is the page's object number.
+pub fn page_images(store: &Store, page_obj: u32) -> Result<Vec<ImageX>> {
+    let Some(res) = inherit(store, page_obj, b"Resources")? else {
+        return Ok(Vec::new());
+    };
+    images_from_res(store, &res)
+}
+
 /// Numeric array of exactly `n` entries, or `None` when the key is absent.
 fn num_array(d: &Dict, key: &[u8], n: usize) -> Result<Option<Vec<f64>>> {
     let Some(v) = d.get(key) else {
@@ -173,13 +198,55 @@ fn num_array(d: &Dict, key: &[u8], n: usize) -> Result<Option<Vec<f64>>> {
     Ok(Some(out))
 }
 
-/// Resolve a page's `/Resources/XObject` dictionary (with `/Parent`
-/// inheritance) into renderable Form XObjects. `page_obj` is the page's
-/// object number.
-pub fn page_xobjects(store: &Store, page_obj: u32) -> Result<Vec<XObject>> {
-    let Some(res) = inherit(store, page_obj, b"Resources")? else {
-        return Ok(Vec::new());
-    };
+/// A Form's own `/Resources`, resolved (see ISO 32000-1 §8.8: a Form's
+/// content resolves names against ITS resources, never the caller's).
+#[derive(Default)]
+struct FormResources {
+    xobjects: Vec<XObject>,
+    gstates: Vec<ExtGState>,
+    shadings: Vec<Shading>,
+    images: Vec<ImageX>,
+}
+
+/// Resolve a `/Resources` dictionary into the four resource kinds a Form's
+/// content can consume. `visited` carries the object numbers along the
+/// resolution path (cycle guard for the XObject chain); `depth` caps the
+/// recursion.
+fn form_resources(
+    store: &Store,
+    res: &Val,
+    visited: &mut HashSet<u32>,
+    depth: usize,
+) -> Result<FormResources> {
+    Ok(FormResources {
+        xobjects: xobjects_from_res(store, res, visited, depth)?,
+        gstates: crate::gstate::gstates_from_res(store, res, depth)?,
+        shadings: crate::shade::shadings_from_res(store, res)?,
+        images: images_from_res(store, res)?,
+    })
+}
+
+/// The `/Resources` key of a stream dict, dereferenced when indirect.
+fn res_of<'a>(sdict: &Dict<'a>, store: &Store<'a>) -> Result<Option<Val<'a>>> {
+    match sdict.get(b"Resources") {
+        None => Ok(None),
+        Some(v) => match v.as_ref() {
+            Some((num, _)) => store.get(num),
+            None => Ok(Some(v.clone())),
+        },
+    }
+}
+
+/// Resolve a `/Resources/XObject` dictionary into renderable Form XObjects,
+/// each carrying its OWN recursively resolved resources. `visited` guards
+/// cycles (a Form referencing an ancestor leaves that entry unresolved, so
+/// `Do` on it errors and the caller falls back); `depth` caps the recursion.
+fn xobjects_from_res(
+    store: &Store,
+    res: &Val,
+    visited: &mut HashSet<u32>,
+    depth: usize,
+) -> Result<Vec<XObject>> {
     let Some(dict) = res
         .as_dict()
         .and_then(|d| d.get(b"XObject"))
@@ -222,21 +289,63 @@ pub fn page_xobjects(store: &Store, page_obj: u32) -> Result<Vec<XObject>> {
         };
         let (filters, parms) = decompress::filter_chain(sdict);
         let content = decompress::apply_chain(data, &filters, &parms, STREAM_BUDGET)?;
+        // The Form's own resources: recursive, cycle-guarded, depth-capped.
+        let fr = match (
+            res_of(sdict, store)?,
+            val.as_ref(),
+            depth + 1 < RES_DEPTH_CAP,
+        ) {
+            (Some(rv), path, true) => {
+                if let Some((num, _)) = path {
+                    visited.insert(num);
+                }
+                let r = form_resources(store, &rv, visited, depth + 1);
+                if let Some((num, _)) = path {
+                    visited.remove(&num);
+                }
+                r?
+            }
+            _ => FormResources::default(),
+        };
         out.push(XObject {
             name: name.as_ref().to_vec(),
             content,
             bbox,
             matrix,
+            xobjects: fr.xobjects,
+            gstates: fr.gstates,
+            shadings: fr.shadings,
+            images: fr.images,
         });
     }
     Ok(out)
 }
 
-/// Resolve a single object as a Form XObject (decoded content plus `/Matrix`
-/// and `/BBox`), regardless of `/Group`. Used for soft-mask `/G` sources,
-/// which are referenced by object number rather than by a `/Resources/XObject`
-/// name. Returns `None` when the object is absent or not a `/Form` stream.
+/// Resolve a page's `/Resources/XObject` dictionary (with `/Parent`
+/// inheritance) into renderable Form XObjects. `page_obj` is the page's
+/// object number.
+pub fn page_xobjects(store: &Store, page_obj: u32) -> Result<Vec<XObject>> {
+    let Some(res) = inherit(store, page_obj, b"Resources")? else {
+        return Ok(Vec::new());
+    };
+    xobjects_from_res(store, &res, &mut HashSet::new(), 0)
+}
+
+/// Resolve a single object as a Form XObject (decoded content plus `/Matrix`,
+/// `/BBox` and its own resources), regardless of `/Group`. Used for soft-mask
+/// `/G` sources, which are referenced by object number rather than by a
+/// `/Resources/XObject` name. Returns `None` when the object is absent or not
+/// a `/Form` stream.
 pub fn resolve_form(store: &Store, obj: u32) -> Result<Option<XObject>> {
+    resolve_form_at(store, obj, 0)
+}
+
+/// `resolve_form` with the SMask-source recursion depth (`depth >= cap`
+/// returns `None`: an honest MuPDF fallback, never a stack overflow).
+pub(crate) fn resolve_form_at(store: &Store, obj: u32, depth: usize) -> Result<Option<XObject>> {
+    if depth >= RES_DEPTH_CAP {
+        return Ok(None);
+    }
     let Some(o) = store.get(obj)? else {
         return Ok(None);
     };
@@ -259,10 +368,22 @@ pub fn resolve_form(store: &Store, obj: u32) -> Result<Option<XObject>> {
     };
     let (filters, parms) = decompress::filter_chain(sdict);
     let content = decompress::apply_chain(data, &filters, &parms, STREAM_BUDGET)?;
+    let fr = match res_of(sdict, store)? {
+        Some(rv) => {
+            let mut visited = HashSet::new();
+            visited.insert(obj);
+            form_resources(store, &rv, &mut visited, depth + 1)?
+        }
+        None => FormResources::default(),
+    };
     Ok(Some(XObject {
         name: Vec::new(),
         content,
         bbox,
         matrix,
+        xobjects: fr.xobjects,
+        gstates: fr.gstates,
+        shadings: fr.shadings,
+        images: fr.images,
     }))
 }

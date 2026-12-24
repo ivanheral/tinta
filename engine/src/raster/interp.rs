@@ -771,11 +771,12 @@ impl Interp {
             clip_stack: Vec::new(),
             path: Vec::new(),
             subs: Vec::new(),
-            shadings: self.shadings.clone(),
-            xobjects: self.xobjects.clone(),
-            images: self.images.clone(),
+            // The mask source Form's OWN resources (its `/Shading` etc.).
+            shadings: xo.shadings.clone(),
+            xobjects: Arc::new(xo.xobjects.clone()),
+            images: Arc::new(xo.images.clone()),
             image_path: self.image_path.clone(),
-            gstates: self.gstates.clone(),
+            gstates: xo.gstates.clone(),
             xobj_depth: 0,
             err: None,
         };
@@ -852,14 +853,14 @@ impl Interp {
             clip_stack: Vec::new(),
             path: Vec::new(),
             subs: Vec::new(),
-            // Inherit the page's shadings too: a Form XObject that paints a
-            // shading (`sh`) resolves it against the page resources, same as
-            // the top-level interpreter.
-            shadings: self.shadings.clone(),
-            xobjects: self.xobjects.clone(),
-            images: self.images.clone(),
+            // The Form's OWN resources (ISO 32000-1 §8.8): a Form's content
+            // resolves `sh`/`gs`/`Do`/image names against its own
+            // `/Resources`, never the caller's (no Pages-style inheritance).
+            shadings: xo.shadings.clone(),
+            xobjects: Arc::new(xo.xobjects.clone()),
+            images: Arc::new(xo.images.clone()),
             image_path: self.image_path.clone(),
-            gstates: self.gstates.clone(),
+            gstates: xo.gstates.clone(),
             xobj_depth: self.xobj_depth + 1,
             err: None,
         };
@@ -3041,6 +3042,10 @@ mod tests {
             content: b"0 g 0 0 10 20 re f".to_vec(),
             bbox: [0.0, 0.0, 20.0, 20.0],
             matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            xobjects: Vec::new(),
+            gstates: Vec::new(),
+            shadings: Vec::new(),
+            images: Vec::new(),
         };
         let g = crate::gstate::ExtGState {
             name: b"M".to_vec(),
@@ -3170,6 +3175,10 @@ mod tests {
             content: b"0 g 0 0 10 20 re f".to_vec(),
             bbox: [0.0, 0.0, 20.0, 20.0],
             matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            xobjects: Vec::new(),
+            gstates: Vec::new(),
+            shadings: Vec::new(),
+            images: Vec::new(),
         };
         let g = crate::gstate::ExtGState {
             name: b"M".to_vec(),
@@ -3444,6 +3453,10 @@ mod tests {
             content: content.to_vec(),
             bbox: [0.0, 0.0, 10.0, 10.0],
             matrix,
+            xobjects: Vec::new(),
+            gstates: Vec::new(),
+            shadings: Vec::new(),
+            images: Vec::new(),
         }
     }
 
@@ -3478,16 +3491,18 @@ mod tests {
 
     #[test]
     fn do_nested_xobject_recurses() {
-        // The outer XObject invokes an inner one; both share the page's
-        // resolved XObjects, so the nested `Do` finds `Inner`.
+        // The outer XObject invokes an inner one through its OWN resources
+        // (ISO 32000-1 §8.8): the nested `Do` finds `Inner` in the outer
+        // Form's `/Resources/XObject`, not in the page's list.
         let inner = test_xobject(
             b"Inner",
             b"1 0 0 rg 0 0 5 5 re f",
             [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
         );
-        let outer = test_xobject(b"Outer", b"/Inner Do", [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let mut outer = test_xobject(b"Outer", b"/Inner Do", [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        outer.xobjects.push(inner);
         let img = Interp::new(20, 20)
-            .with_xobjects(vec![outer, inner])
+            .with_xobjects(vec![outer])
             .run(b"/Outer Do")
             .expect("run");
         assert_eq!(img.pixel(2, 2), [255, 0, 0]); // inner red rect via nested Do
@@ -3495,13 +3510,86 @@ mod tests {
 
     #[test]
     fn do_recursion_depth_capped() {
-        // A self-referencing XObject must not loop forever: past the depth
-        // cap `Do` errors (MuPDF fallback) instead of hanging / overflowing.
-        let xo = test_xobject(b"Loop", b"/Loop Do", [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        // A self-referencing XObject (it carries a copy of itself in its own
+        // resources) must not loop forever: past the depth cap `Do` errors
+        // (MuPDF fallback) instead of hanging / overflowing.
+        let mut xo = test_xobject(b"Loop", b"/Loop Do", [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        xo.xobjects.push(xo.clone());
         assert!(Interp::new(20, 20)
             .with_xobjects(vec![xo])
             .run(b"/Loop Do")
             .is_err());
+    }
+
+    #[test]
+    fn do_form_uses_own_resources() {
+        // A Form's content resolves `sh` and `gs` against its OWN resources:
+        // the page carries a GREEN shading named /Sh, the Form a GRAY one —
+        // the Form paints gray (its own), and its own /A gs (ca 0.5) applies.
+        let page_sh = sh_test_shading("pop pop 0 1 0", &[0.0, 20.0, 0.0, 20.0], [false, false]);
+        let form_sh = sh_test_shading(
+            "pop pop 0.5 0.5 0.5",
+            &[0.0, 20.0, 0.0, 20.0],
+            [false, false],
+        );
+        let g = crate::gstate::ExtGState {
+            name: b"A".to_vec(),
+            fill_alpha: 0.5,
+            fill_alpha_set: true,
+            stroke_alpha: 1.0,
+            stroke_alpha_set: false,
+            bm: crate::gstate::BM_NORMAL,
+            smask: None,
+        };
+        let mut form = test_xobject(b"F", b"/A gs /Sh sh", [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        form.shadings.push(form_sh);
+        form.gstates.push(g);
+        let img = Interp::with_shadings(20, 20, &[page_sh])
+            .with_xobjects(vec![form])
+            .run(b"/F Do")
+            .expect("run");
+        let p = img.pixel(5, 5);
+        // Gray 128 at ca 0.5 over white: R/G/B ~191 (page's green would give
+        // a different tone; the point is the Form's OWN gray + alpha).
+        for (ch, v) in p.iter().enumerate() {
+            assert!((*v as i32 - 191).abs() <= 2, "channel {ch} got {p:?}");
+        }
+    }
+
+    #[test]
+    fn smask_form_uses_own_shading() {
+        // The /SMask /G source Form paints a shading from its OWN resources
+        // (the fractal's G2 case: /M lives only in the mask Form's dict).
+        // Gray-0.5 shading -> luminance mask 128 -> the black fill below it
+        // composites at ci = 128 over white (~127), NOT at the page shading's
+        // luminance (green would give ~105).
+        let form_sh = sh_test_shading(
+            "pop pop 0.5 0.5 0.5",
+            &[0.0, 20.0, 0.0, 20.0],
+            [false, false],
+        );
+        let mut form = test_xobject(b"M", b"/Sh sh", [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        form.shadings.push(form_sh);
+        let g = crate::gstate::ExtGState {
+            name: b"M".to_vec(),
+            fill_alpha: 1.0,
+            fill_alpha_set: false,
+            stroke_alpha: 1.0,
+            stroke_alpha_set: false,
+            bm: crate::gstate::BM_NORMAL,
+            smask: Some(crate::gstate::SoftMask {
+                g: 0,
+                s: 0,
+                form: Some(form),
+            }),
+        };
+        let img = Interp::new(20, 20)
+            .with_gstates(vec![g])
+            .run(b"/M gs 0 0 20 20 re f")
+            .expect("run");
+        let p = img.pixel(5, 5);
+        assert!((p[0] as i32 - 127).abs() <= 2, "got {p:?}");
+        assert_eq!(p, [p[0], p[0], p[0]], "gray, got {p:?}");
     }
 
     /// Write a one-page PDF with a single Flate-compressed image XObject
