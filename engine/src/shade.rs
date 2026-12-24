@@ -9,7 +9,7 @@
 use crate::decompress::flate_limited;
 use crate::error::{Error, Result};
 use crate::lex::{Dict, Val};
-use crate::pages::inherit;
+use crate::pages::inherit_res;
 use crate::raster::func::Func4;
 use crate::store::Store;
 use std::sync::Arc;
@@ -471,7 +471,7 @@ pub fn shadings_from_res(store: &Store, res: &Val) -> Result<Vec<Shading>> {
 /// Resolve a page's `/Resources/Shading` dictionary (with `/Parent`
 /// inheritance) into compiled specs. `page_obj` is the page's object number.
 pub fn page_shadings(store: &Store, page_obj: u32) -> Result<Vec<Shading>> {
-    let Some(res) = inherit(store, page_obj, b"Resources")? else {
+    let Some(res) = inherit_res(store, page_obj)? else {
         return Ok(Vec::new());
     };
     shadings_from_res(store, &res)

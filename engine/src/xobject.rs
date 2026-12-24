@@ -11,7 +11,7 @@ use crate::decompress::{self, STREAM_BUDGET};
 use crate::error::{Error, Result};
 use crate::gstate::ExtGState;
 use crate::lex::{Dict, Val};
-use crate::pages::inherit;
+use crate::pages::inherit_res;
 use crate::shade::Shading;
 use crate::store::Store;
 use crate::xref::Entry;
@@ -178,7 +178,7 @@ pub fn images_from_res(store: &Store, res: &Val) -> Result<Vec<ImageX>> {
 /// Resolve a page's `/Resources/XObject` image entries (with `/Parent`
 /// inheritance). `page_obj` is the page's object number.
 pub fn page_images(store: &Store, page_obj: u32) -> Result<Vec<ImageX>> {
-    let Some(res) = inherit(store, page_obj, b"Resources")? else {
+    let Some(res) = inherit_res(store, page_obj)? else {
         return Ok(Vec::new());
     };
     images_from_res(store, &res)
@@ -348,7 +348,7 @@ fn xobjects_from_res(
 /// inheritance) into renderable Form XObjects. `page_obj` is the page's
 /// object number.
 pub fn page_xobjects(store: &Store, page_obj: u32) -> Result<Vec<XObject>> {
-    let Some(res) = inherit(store, page_obj, b"Resources")? else {
+    let Some(res) = inherit_res(store, page_obj)? else {
         return Ok(Vec::new());
     };
     xobjects_from_res(store, &res, &mut HashSet::new(), 0)

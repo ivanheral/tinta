@@ -144,6 +144,22 @@ pub(crate) fn inherit<'a>(store: &Store<'a>, page: u32, key: &[u8]) -> Result<Op
     }
 }
 
+/// A page's `/Resources` dictionary (with `/Parent` inheritance), resolved
+/// through an indirect reference when the node stores it as `N 0 R` (the
+/// `infinito` monster keeps `/Resources` only at the root, as a reference).
+/// `inherit` alone would hand back the raw `Ref`, and `as_dict()` on a ref is
+/// `None` — silently empty resources.
+pub(crate) fn inherit_res<'a>(store: &Store<'a>, page: u32) -> Result<Option<Val<'a>>> {
+    let res = match inherit(store, page, b"Resources")? {
+        None => return Ok(None),
+        Some(r) => r,
+    };
+    match res.as_ref() {
+        Some((num, _)) => store.get(num),
+        None => Ok(Some(res)),
+    }
+}
+
 /// Inherited page attributes gathered in a single `/Parent` walk (ISO
 /// inheritance: the nearest ancestor that defines each attribute wins).
 /// One walk replaces the four per-attribute walks, and the per-walk

@@ -8,7 +8,7 @@
 
 use crate::error::{Error, Result};
 use crate::lex::{Dict, Val};
-use crate::pages::inherit;
+use crate::pages::inherit_res;
 use crate::store::Store;
 use crate::xobject::XObject;
 
@@ -174,7 +174,7 @@ pub fn gstates_from_res(store: &Store, res: &Val, depth: usize) -> Result<Vec<Ex
 /// Resolve a page's `/Resources/ExtGState` dictionary (with `/Parent`
 /// inheritance) into compiled specs. `page_obj` is the page's object number.
 pub fn page_gstates(store: &Store, page_obj: u32) -> Result<Vec<ExtGState>> {
-    let Some(res) = inherit(store, page_obj, b"Resources")? else {
+    let Some(res) = inherit_res(store, page_obj)? else {
         return Ok(Vec::new());
     };
     gstates_from_res(store, &res, 0)
