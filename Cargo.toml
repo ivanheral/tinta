@@ -19,7 +19,7 @@ unused_dependencies = "allow"
 [dependencies]
 eframe = "0.38"
 egui = "0.38"
-mupdf = { version = "0.8", default-features = false, features = ["base14-fonts"] }
+mupdf = { version = "0.8", default-features = false, features = ["base14-fonts", "system-fonts"] }
 tinta-engine = { path = "engine" }
 mimalloc = "0.1"
 directories = "6"

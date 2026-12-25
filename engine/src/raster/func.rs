@@ -16,6 +16,13 @@
 
 use crate::error::{Error, Result};
 use fearless_simd::{f64x4, Simd, SimdBase, SimdFloat};
+use std::sync::OnceLock;
+
+/// Cached CPU parallelism count (avoids syscall on every band dispatch).
+pub fn cached_level() -> fearless_simd::Level {
+    static LEVEL: OnceLock<fearless_simd::Level> = OnceLock::new();
+    *LEVEL.get_or_init(fearless_simd::Level::new)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Op {
@@ -47,6 +54,7 @@ enum Op {
     Ne,
     And,
     Or,
+    Xor,
     Not,
     Dup,
     Exch,
@@ -89,27 +97,43 @@ pub struct Func4 {
 const SIMD_STACK: usize = 128;
 
 /// One static instruction of the SIMD plan, with compact slot ids assigned
-/// after dead-store elimination (the plan is straight-line: no depth state
-/// at runtime).
-#[derive(Clone, Copy, Debug)]
+/// after dead-store elimination (or structured `RepeatIf` blocks).
+#[derive(Clone, Debug, PartialEq)]
 enum SOp {
     /// st[slot] = splat(v)
     Const(f64, u32),
-    /// st[a] = op(st[a], st[b]); op: 0 add, 1 sub, 2 mul, 3 div
+    /// st[a] = op(st[a], st[b]); op: 0 add, 1 sub, 2 mul, 3 div, 4 idiv
     Bin(u8, u32, u32),
-    /// st[slot] = op(st[slot]); op: 0 neg, 1 trunc (cvi), 2 floor
+    /// st[slot] = op(st[slot]); op: 0 neg, 1 trunc (cvi), 2 floor, 3 abs, 4 sqrt, 5 sin(deg), 6 cos(deg), 7 not
     Un(u8, u32),
+    /// st[a] = op(st[a], st[b]); op: 0 and, 1 or, 2 xor (bitwise on i64)
+    Bit(u8, u32, u32),
+    /// st[a] = cmp(st[a], st[b]) as 1.0/0.0; op: 0 lt, 1 gt, 2 le, 3 ge, 4 eq, 5 ne
+    Cmp(u8, u32, u32),
     /// st[a] = fast_mod(st[a], st[b])
     Mod(u32, u32),
-    /// st[dst] = st[src]   (dup / index)
+    /// st[a] = fast_mod(st[a], d) with precomputed `1.0 / d` (avoids SIMD div)
+    ModConst(u32, f64, f64),
+    /// st[dst] = st[src]   (dup / index / copy)
     CopyAt(u32, u32),
     /// swap st[i], st[j]   (exch / roll expansion)
     Exch2(u32, u32),
+    /// Repeated identical `cond { body } if` block (`repeat >= 1`).
+    /// If `cond` evaluates to 0 for a lane, `body` does not run for that lane
+    /// (its stack state is unchanged), so subsequent repetitions stay 0 for
+    /// that lane and we break out as soon as all lanes escape!
+    RepeatIf {
+        cond_slot: u32,
+        cond_ops: Vec<SOp>,
+        body_ops: Vec<SOp>,
+        repeat: u32,
+    },
 }
 
 /// Stack cap: a runaway program errors instead of eating memory (the arena's
-/// unrolled programs keep the stack shallow).
-const MAX_STACK: usize = 1 << 20;
+/// unrolled programs keep the stack shallow; 8192 stops `ps4_copia_doble`
+/// immediately before wasting CPU or RAM).
+const MAX_STACK: usize = 8192;
 
 fn op_of(name: &[u8]) -> Option<Op> {
     Some(match name {
@@ -141,6 +165,7 @@ fn op_of(name: &[u8]) -> Option<Op> {
         b"ne" => Op::Ne,
         b"and" => Op::And,
         b"or" => Op::Or,
+        b"xor" => Op::Xor,
         b"not" => Op::Not,
         b"dup" => Op::Dup,
         b"exch" => Op::Exch,
@@ -284,44 +309,22 @@ fn match_braces(toks: &[Tok]) -> Result<Vec<Option<usize>>> {
     Ok(match_of)
 }
 
-/// Static straight-line plan for the SIMD lockstep path. Only programs
-/// without jumps, with constant stack indices (roll/index/exch) and using
-/// the supported op set qualify; anything else returns None (scalar path).
-/// `block_ok[i]`: token i is a bare `{`/`}` (no-op) — conditional braces
-/// carry jumps and disqualify.
-///
-/// Three phases: (1) full plan over logical stack slots (unrolled arena
-/// programs grow deep — enigma reaches ~2·10^5); (2) dead-store elimination
-/// via backward liveness — values never read again are dropped, which for
-/// enigma removes ~all but the last rounds (its reads only reach the top
-/// few slots); (3) compact renumbering of the surviving slots, so the
-/// runtime stack stays within `SIMD_STACK`.
-fn build_simd_plan(
-    toks: &[Tok],
-    block_ok: &[bool],
-    n_in: usize,
-) -> Option<(Vec<SOp>, Vec<u32>, Vec<u32>)> {
-    const MAX_D: usize = 1 << 20;
-    if n_in == 0 {
-        return None; // no inputs: the scalar path handles degenerate programs
-    }
-    // Phase 1: full plan with logical slots.
-    let mut full: Vec<SOp> = Vec::new();
-    let mut d: usize = n_in;
+/// Helper to compile a straight-line token slice (at starting stack depth `d`)
+/// into `SOp`s, returning the updated stack depth or `None` if unsupported.
+fn compile_linear_ops(toks: &[Tok], d: &mut usize, out: &mut Vec<SOp>, max_d: usize) -> Option<()> {
     let mut last_num: Option<f64> = None;
     let mut prev_num: Option<f64> = None;
-    for (i, t) in toks.iter().enumerate() {
+    let mut const_val: std::collections::HashMap<usize, f64> = std::collections::HashMap::new();
+    for t in toks {
         match t {
             Tok::Num(v) => {
-                full.push(SOp::Const(*v, d as u32));
-                d += 1;
+                out.push(SOp::Const(*v, *d as u32));
+                const_val.insert(*d, *v);
+                *d += 1;
                 prev_num = last_num;
                 last_num = Some(*v);
             }
             Tok::Open | Tok::Close => {
-                if !block_ok[i] {
-                    return None;
-                }
                 last_num = None;
                 prev_num = None;
             }
@@ -331,59 +334,175 @@ fn build_simd_plan(
                 last_num = None;
                 prev_num = None;
                 match op_of(name) {
-                    Some(Op::Add) | Some(Op::Sub) | Some(Op::Mul) | Some(Op::Div) => {
-                        if d < 2 {
+                    Some(Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv) => {
+                        if *d < 2 {
                             return None;
                         }
-                        let o = if is(name, b"add") {
-                            0
-                        } else if is(name, b"sub") {
-                            1
-                        } else if is(name, b"mul") {
-                            2
-                        } else {
-                            3
+                        let o = match op_of(name)? {
+                            Op::Add => 0,
+                            Op::Sub => 1,
+                            Op::Mul => 2,
+                            Op::Div => 3,
+                            _ => 4,
                         };
-                        full.push(SOp::Bin(o, (d - 2) as u32, (d - 1) as u32));
-                        d -= 1;
+                        const_val.remove(&(*d - 2));
+                        const_val.remove(&(*d - 1));
+                        out.push(SOp::Bin(o, (*d - 2) as u32, (*d - 1) as u32));
+                        *d -= 1;
                     }
                     Some(Op::Mod) => {
-                        if d < 2 {
+                        if *d < 2 {
                             return None;
                         }
-                        full.push(SOp::Mod((d - 2) as u32, (d - 1) as u32));
-                        d -= 1;
+                        let divisor = const_val.get(&(*d - 1)).copied();
+                        const_val.remove(&(*d - 2));
+                        const_val.remove(&(*d - 1));
+                        if let Some(yv) = divisor {
+                            const LIM: f64 = (1u64 << 24) as f64;
+                            if yv > 0.0 && yv < LIM && yv == yv.trunc() {
+                                out.push(SOp::ModConst((*d - 2) as u32, yv, 1.0 / yv));
+                            } else {
+                                out.push(SOp::Mod((*d - 2) as u32, (*d - 1) as u32));
+                            }
+                        } else {
+                            out.push(SOp::Mod((*d - 2) as u32, (*d - 1) as u32));
+                        }
+                        *d -= 1;
+                    }
+                    Some(Op::And | Op::Or | Op::Xor) => {
+                        if *d < 2 {
+                            return None;
+                        }
+                        let o = match op_of(name)? {
+                            Op::And => 0,
+                            Op::Or => 1,
+                            _ => 2,
+                        };
+                        const_val.remove(&(*d - 2));
+                        const_val.remove(&(*d - 1));
+                        out.push(SOp::Bit(o, (*d - 2) as u32, (*d - 1) as u32));
+                        *d -= 1;
+                    }
+                    Some(Op::Lt | Op::Gt | Op::Le | Op::Ge | Op::Eq | Op::Ne) => {
+                        if *d < 2 {
+                            return None;
+                        }
+                        let o = match op_of(name)? {
+                            Op::Lt => 0,
+                            Op::Gt => 1,
+                            Op::Le => 2,
+                            Op::Ge => 3,
+                            Op::Eq => 4,
+                            _ => 5,
+                        };
+                        const_val.remove(&(*d - 2));
+                        const_val.remove(&(*d - 1));
+                        out.push(SOp::Cmp(o, (*d - 2) as u32, (*d - 1) as u32));
+                        *d -= 1;
                     }
                     Some(Op::Neg) => {
-                        if d < 1 {
+                        if *d < 1 {
                             return None;
                         }
-                        full.push(SOp::Un(0, (d - 1) as u32));
+                        const_val.remove(&(*d - 1));
+                        out.push(SOp::Un(0, (*d - 1) as u32));
                     }
-                    Some(Op::Cvi) | Some(Op::Trunc) => {
-                        if d < 1 {
+                    Some(Op::Cvi | Op::Trunc) => {
+                        if *d < 1 {
                             return None;
                         }
-                        full.push(SOp::Un(1, (d - 1) as u32));
+                        const_val.remove(&(*d - 1));
+                        out.push(SOp::Un(1, (*d - 1) as u32));
                     }
                     Some(Op::Floor) => {
-                        if d < 1 {
+                        if *d < 1 {
                             return None;
                         }
-                        full.push(SOp::Un(2, (d - 1) as u32));
+                        const_val.remove(&(*d - 1));
+                        out.push(SOp::Un(2, (*d - 1) as u32));
+                    }
+                    Some(Op::Abs) => {
+                        if *d < 1 {
+                            return None;
+                        }
+                        const_val.remove(&(*d - 1));
+                        out.push(SOp::Un(3, (*d - 1) as u32));
+                    }
+                    Some(Op::Sqrt) => {
+                        if *d < 1 {
+                            return None;
+                        }
+                        const_val.remove(&(*d - 1));
+                        out.push(SOp::Un(4, (*d - 1) as u32));
+                    }
+                    Some(Op::Sin) => {
+                        if *d < 1 {
+                            return None;
+                        }
+                        const_val.remove(&(*d - 1));
+                        out.push(SOp::Un(5, (*d - 1) as u32));
+                    }
+                    Some(Op::Cos) => {
+                        if *d < 1 {
+                            return None;
+                        }
+                        const_val.remove(&(*d - 1));
+                        out.push(SOp::Un(6, (*d - 1) as u32));
+                    }
+                    Some(Op::Not) => {
+                        if *d < 1 {
+                            return None;
+                        }
+                        const_val.remove(&(*d - 1));
+                        out.push(SOp::Un(7, (*d - 1) as u32));
+                    }
+                    Some(Op::Cvr) => {
+                        if *d < 1 {
+                            return None;
+                        }
                     }
                     Some(Op::Pop) => {
-                        if d < 1 {
+                        if *d < 1 {
                             return None;
                         }
-                        d -= 1;
+                        const_val.remove(&(*d - 1));
+                        *d -= 1;
                     }
                     Some(Op::Dup) => {
-                        if d < 1 {
+                        if *d < 1 {
                             return None;
                         }
-                        full.push(SOp::CopyAt((d - 1) as u32, d as u32));
-                        d += 1;
+                        if let Some(&v) = const_val.get(&(*d - 1)) {
+                            const_val.insert(*d, v);
+                        }
+                        out.push(SOp::CopyAt((*d - 1) as u32, *d as u32));
+                        *d += 1;
+                    }
+                    Some(Op::Copy) => {
+                        let cnt_f = ln?;
+                        if cnt_f < 0.0 || cnt_f > 16.0 {
+                            return None;
+                        }
+                        let cnt = cnt_f as usize;
+                        // Pop the constant `n` pushed right before `copy` (`Const` already emitted).
+                        *d -= 1;
+                        const_val.remove(d);
+                        if let Some(SOp::Const(_, slot)) = out.last() {
+                            if *slot as usize == *d {
+                                out.pop();
+                            }
+                        }
+                        if cnt > *d || *d + cnt > max_d {
+                            return None;
+                        }
+                        let base = *d - cnt;
+                        for k in 0..cnt {
+                            if let Some(&v) = const_val.get(&(base + k)) {
+                                const_val.insert(*d + k, v);
+                            }
+                            out.push(SOp::CopyAt((base + k) as u32, (*d + k) as u32));
+                        }
+                        *d += cnt;
                     }
                     Some(Op::Index) => {
                         let j = ln?;
@@ -391,42 +510,71 @@ fn build_simd_plan(
                             return None;
                         }
                         let j = j as usize;
-                        if d < 1 || j >= d {
+                        // Pop the constant index argument pushed just prior.
+                        *d -= 1;
+                        const_val.remove(d);
+                        if matches!(out.last(), Some(SOp::Const(_, slot)) if *slot as usize == *d) {
+                            out.pop();
+                        }
+                        if *d < 1 || j >= *d {
                             return None;
                         }
-                        full.push(SOp::CopyAt((d - 1 - j) as u32, d as u32));
-                        d += 1;
+                        if let Some(&v) = const_val.get(&(*d - 1 - j)) {
+                            const_val.insert(*d, v);
+                        }
+                        out.push(SOp::CopyAt((*d - 1 - j) as u32, *d as u32));
+                        *d += 1;
                     }
                     Some(Op::Exch) => {
-                        let i = ln.unwrap_or(1.0);
-                        if i < 1.0 {
+                        if *d < 2 {
                             return None;
                         }
-                        let i = i as usize;
-                        if d < 2 || i >= d {
-                            return None;
+                        let a = *d - 1;
+                        let b = *d - 2;
+                        let va = const_val.remove(&a);
+                        let vb = const_val.remove(&b);
+                        if let Some(v) = va {
+                            const_val.insert(b, v);
                         }
-                        full.push(SOp::Exch2((d - 1) as u32, (d - 1 - i) as u32));
+                        if let Some(v) = vb {
+                            const_val.insert(a, v);
+                        }
+                        out.push(SOp::Exch2(a as u32, b as u32));
                     }
                     Some(Op::Roll) => {
-                        // `cnt j roll`: both constants adjacent (j on top).
                         let j = ln?;
                         let cnt_f = ln2?;
-                        if cnt_f <= 0.0 || cnt_f > 16.0 || (cnt_f as usize) > d {
+                        if cnt_f <= 0.0 || cnt_f > 16.0 {
                             return None;
                         }
                         let cnt = cnt_f as usize;
-                        // Scalar semantics: rotate_right(j.rem_euclid(cnt))
-                        // over the top cnt slots — expanded as adjacent
-                        // transpositions (rotate_left(cnt - je)).
+                        // Pop `j` and `cnt` pushed just prior.
+                        if *d < 2 {
+                            return None;
+                        }
+                        *d -= 2;
+                        const_val.remove(d);
+                        const_val.remove(&(*d + 1));
+                        for expected_slot in [*d + 1, *d] {
+                            if matches!(out.last(), Some(SOp::Const(_, slot)) if *slot as usize == expected_slot)
+                            {
+                                out.pop();
+                            }
+                        }
+                        if cnt > *d {
+                            return None;
+                        }
                         let je = j.rem_euclid(cnt as f64) as usize;
+                        for k in 0..cnt {
+                            const_val.remove(&(*d - 1 - k));
+                        }
                         if je != 0 {
                             let l = (cnt - je) % cnt;
                             for _ in 0..l {
                                 for k in 0..cnt - 1 {
-                                    full.push(SOp::Exch2(
-                                        (d - cnt + k) as u32,
-                                        (d - cnt + k + 1) as u32,
+                                    out.push(SOp::Exch2(
+                                        (*d - cnt + k) as u32,
+                                        (*d - cnt + k + 1) as u32,
                                     ));
                                 }
                             }
@@ -436,67 +584,58 @@ fn build_simd_plan(
                 }
             }
         }
-        if d > MAX_D {
+        if *d > max_d {
             return None;
         }
     }
-    // Phase 2: dead-store elimination (backward liveness). `live` holds the
-    // slots read by later ops; an op whose written slots are all dead is
-    // dropped (its reads no longer need keeping either). Seeded with the top
-    // slots: `eval` reads them as outputs, and that read is not a plan op.
-    let mut live: std::collections::HashSet<u32> =
-        (d.saturating_sub(4)..d).map(|s| s as u32).collect();
-    let mut keep = vec![false; full.len()];
-    for idx in (0..full.len()).rev() {
-        let mut reads = [0u32; 2];
-        let mut writes = [0u32; 2];
-        let (nr, nw) = match full[idx] {
-            SOp::Const(_, s) => {
-                writes[0] = s;
-                (0, 1)
+    Some(())
+}
+
+fn sop_reads_writes(op: &SOp, reads: &mut Vec<u32>, writes: &mut Vec<u32>) {
+    reads.clear();
+    writes.clear();
+    match op {
+        SOp::Const(_, s) => writes.push(*s),
+        SOp::Bin(_, a, b) | SOp::Bit(_, a, b) | SOp::Cmp(_, a, b) | SOp::Mod(a, b) => {
+            reads.push(*a);
+            reads.push(*b);
+            writes.push(*a);
+        }
+        SOp::ModConst(a, _, _) | SOp::Un(_, a) => {
+            reads.push(*a);
+            writes.push(*a);
+        }
+        SOp::CopyAt(src, dst) => {
+            reads.push(*src);
+            writes.push(*dst);
+        }
+        SOp::Exch2(i, j) => {
+            reads.push(*i);
+            reads.push(*j);
+            writes.push(*i);
+            writes.push(*j);
+        }
+        SOp::RepeatIf {
+            cond_slot,
+            cond_ops,
+            body_ops,
+            ..
+        } => {
+            // Conservative: mark all slots read/written inside cond/body as live.
+            let mut r2 = Vec::new();
+            let mut w2 = Vec::new();
+            for sub in cond_ops.iter().chain(body_ops.iter()) {
+                sop_reads_writes(sub, &mut r2, &mut w2);
+                reads.extend_from_slice(&r2);
+                writes.extend_from_slice(&w2);
             }
-            SOp::Bin(_, a, b) => {
-                reads[0] = a;
-                reads[1] = b;
-                writes[0] = a;
-                (2, 1)
-            }
-            SOp::Un(_, s) => {
-                reads[0] = s;
-                writes[0] = s;
-                (1, 1)
-            }
-            SOp::Mod(a, b) => {
-                reads[0] = a;
-                reads[1] = b;
-                writes[0] = a;
-                (2, 1)
-            }
-            SOp::CopyAt(src, dst) => {
-                reads[0] = src;
-                writes[0] = dst;
-                (1, 1)
-            }
-            SOp::Exch2(i, j) => {
-                reads[0] = i;
-                reads[1] = j;
-                writes[0] = i;
-                writes[1] = j;
-                (2, 2)
-            }
-        };
-        let k = writes[..nw].iter().any(|w| live.contains(w));
-        keep[idx] = k;
-        if k {
-            for r in &reads[..nr] {
-                live.insert(*r);
-            }
+            reads.push(*cond_slot);
         }
     }
-    // Phase 3: compact renumbering of surviving slots.
-    let mut map: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-    let mut next: u32 = 0;
-    fn assign_slot(map: &mut std::collections::HashMap<u32, u32>, next: &mut u32, s: u32) -> u32 {
+}
+
+fn remap_sop(op: &SOp, map: &mut std::collections::HashMap<u32, u32>, next: &mut u32) -> SOp {
+    let mut assign = |s: u32| -> u32 {
         if let Some(&id) = map.get(&s) {
             return id;
         }
@@ -504,46 +643,168 @@ fn build_simd_plan(
         *next += 1;
         map.insert(s, id);
         id
+    };
+    fn remap_inner(op: &SOp, map: &mut std::collections::HashMap<u32, u32>, next: &mut u32) -> SOp {
+        remap_sop(op, map, next)
     }
-    let mut plan: Vec<SOp> = Vec::new();
-    for (idx, op) in full.iter().enumerate() {
-        if !keep[idx] {
+    match op {
+        SOp::Const(v, s) => SOp::Const(*v, assign(*s)),
+        SOp::Bin(o, a, b) => SOp::Bin(*o, assign(*a), assign(*b)),
+        SOp::Bit(o, a, b) => SOp::Bit(*o, assign(*a), assign(*b)),
+        SOp::Cmp(o, a, b) => SOp::Cmp(*o, assign(*a), assign(*b)),
+        SOp::Un(o, s) => SOp::Un(*o, assign(*s)),
+        SOp::Mod(a, b) => SOp::Mod(assign(*a), assign(*b)),
+        SOp::ModConst(a, y, inv) => SOp::ModConst(assign(*a), *y, *inv),
+        SOp::CopyAt(s, t) => SOp::CopyAt(assign(*s), assign(*t)),
+        SOp::Exch2(i, j) => SOp::Exch2(assign(*i), assign(*j)),
+        SOp::RepeatIf {
+            cond_slot,
+            cond_ops,
+            body_ops,
+            repeat,
+        } => SOp::RepeatIf {
+            cond_slot: assign(*cond_slot),
+            cond_ops: cond_ops.iter().map(|x| remap_inner(x, map, next)).collect(),
+            body_ops: body_ops.iter().map(|x| remap_inner(x, map, next)).collect(),
+            repeat: *repeat,
+        },
+    }
+}
+
+/// Static straight-line + structured `if`-loop plan for the SIMD lockstep path.
+fn build_simd_plan(
+    toks: &[Tok],
+    match_of: &[Option<usize>],
+    kind_cond: &[bool],
+    block_ok: &[bool],
+    n_in: usize,
+) -> Option<(Vec<SOp>, Vec<u32>, Vec<u32>)> {
+    const MAX_D: usize = 1 << 20;
+    if n_in == 0 {
+        return None;
+    }
+    let mut full: Vec<SOp> = Vec::new();
+    let mut d: usize = n_in;
+    let mut i = 0;
+    while i < toks.len() {
+        // Check if a run of tokens leads up to a `cond { body } if` block.
+        if matches!(toks[i], Tok::Open) && !block_ok[i] {
+            if !kind_cond[i] {
+                return None; // `ifelse` or unsupported jump: scalar path
+            }
+            let close = match_of[i]?;
+            // `{ body } if`: check that `body` has no nested non-bare blocks and preserves stack depth.
+            let body_toks = &toks[i + 1..close];
+            if body_toks
+                .iter()
+                .enumerate()
+                .any(|(bi, _)| !block_ok[i + 1 + bi])
+            {
+                return None;
+            }
+            if d < 1 {
+                return None;
+            }
+            let cond_slot = (d - 1) as u32;
+            let base_d = d - 1;
+            let mut body_d = base_d;
+            let mut body_ops = Vec::new();
+            compile_linear_ops(body_toks, &mut body_d, &mut body_ops, MAX_D)?;
+            if body_d != base_d {
+                return None; // conditional body changes stack depth
+            }
+            // Split `full` at the last `RepeatIf` (or start) to extract this `if`'s condition ops.
+            let split = full
+                .iter()
+                .rposition(|op| matches!(op, SOp::RepeatIf { .. }))
+                .map(|p| p + 1)
+                .unwrap_or(0);
+            let tail_cond: Vec<SOp> = full.drain(split..).collect();
+            d = base_d;
+            if let Some(SOp::RepeatIf {
+                cond_slot: pcs,
+                cond_ops: pc,
+                body_ops: pb,
+                repeat,
+            }) = full.last_mut()
+            {
+                if *pcs == cond_slot && *pc == tail_cond && *pb == body_ops {
+                    *repeat = repeat.saturating_add(1);
+                    i = close + 2; // skip `}` and `if`
+                    continue;
+                }
+            }
+            full.push(SOp::RepeatIf {
+                cond_slot,
+                cond_ops: tail_cond,
+                body_ops,
+                repeat: 1,
+            });
+            i = close + 2;
             continue;
         }
-        plan.push(match *op {
-            SOp::Const(v, s) => SOp::Const(v, assign_slot(&mut map, &mut next, s)),
-            SOp::Bin(o, a, b) => SOp::Bin(
-                o,
-                assign_slot(&mut map, &mut next, a),
-                assign_slot(&mut map, &mut next, b),
-            ),
-            SOp::Un(o, s) => SOp::Un(o, assign_slot(&mut map, &mut next, s)),
-            SOp::Mod(a, b) => SOp::Mod(
-                assign_slot(&mut map, &mut next, a),
-                assign_slot(&mut map, &mut next, b),
-            ),
-            SOp::CopyAt(s, t) => SOp::CopyAt(
-                assign_slot(&mut map, &mut next, s),
-                assign_slot(&mut map, &mut next, t),
-            ),
-            SOp::Exch2(i, j) => SOp::Exch2(
-                assign_slot(&mut map, &mut next, i),
-                assign_slot(&mut map, &mut next, j),
-            ),
-        });
+        // Scan a maximal chunk up to the next non-bare `{` / `}`.
+        let start = i;
+        while i < toks.len() && !(matches!(toks[i], Tok::Open | Tok::Close) && !block_ok[i]) {
+            i += 1;
+        }
+        if i > start {
+            compile_linear_ops(&toks[start..i], &mut d, &mut full, MAX_D)?;
+        } else {
+            return None;
+        }
+    }
+
+    // Phase 2: dead-store elimination (only across straight-line prefixes/suffixes;
+    // keep all RepeatIf ops and everything they read).
+    let mut live: std::collections::HashSet<u32> =
+        (d.saturating_sub(4)..d).map(|s| s as u32).collect();
+    let mut keep = vec![false; full.len()];
+    let mut reads = Vec::new();
+    let mut writes = Vec::new();
+    for idx in (0..full.len()).rev() {
+        sop_reads_writes(&full[idx], &mut reads, &mut writes);
+        let k =
+            matches!(full[idx], SOp::RepeatIf { .. }) || writes.iter().any(|w| live.contains(w));
+        keep[idx] = k;
+        if k {
+            for r in &reads {
+                live.insert(*r);
+            }
+        }
+    }
+    let mut map: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut next: u32 = 0;
+    let mut plan: Vec<SOp> = Vec::new();
+    for (idx, op) in full.iter().enumerate() {
+        if keep[idx] {
+            plan.push(remap_sop(op, &mut map, &mut next));
+        }
     }
     if next as usize > SIMD_STACK {
-        return None; // live set too wide: scalar path
+        return None;
     }
     let mut simd_in = Vec::with_capacity(n_in);
     for k in 0..n_in {
-        simd_in.push(assign_slot(&mut map, &mut next, k as u32));
+        let slot = if let Some(&id) = map.get(&(k as u32)) {
+            id
+        } else {
+            let id = next;
+            next += 1;
+            map.insert(k as u32, id);
+            id
+        };
+        if next as usize > SIMD_STACK {
+            return None;
+        }
+        simd_in.push(slot);
     }
     let top = d.min(4);
     let mut simd_out = Vec::new();
     if d > 0 {
         for s in (d - top)..d {
-            simd_out.push(assign_slot(&mut map, &mut next, s as u32));
+            let slot = *map.get(&(s as u32))?;
+            simd_out.push(slot);
         }
     }
     Some((plan, simd_in, simd_out))
@@ -670,8 +931,13 @@ impl Func4 {
                 _ => true,
             })
             .collect();
-        let (simd_plan, simd_in, simd_out) = build_simd_plan(&toks, &block_ok, domain.len() / 2)
-            .unwrap_or((Vec::new(), Vec::new(), Vec::new()));
+        let kind_cond: Vec<bool> = kind.iter().map(|&k| k == Kind::Cond).collect();
+        let (simd_plan, simd_in, simd_out) =
+            build_simd_plan(&toks, &m, &kind_cond, &block_ok, domain.len() / 2).unwrap_or((
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ));
         let simd_plan = if simd_plan.is_empty() {
             None
         } else {
@@ -723,40 +989,7 @@ impl Func4 {
         if self.simd_in.len() > 1 {
             st[self.simd_in[1] as usize] = *ys;
         }
-        for op in plan {
-            match *op {
-                SOp::Const(v, slot) => st[slot as usize] = f64x4::splat(simd, v),
-                SOp::Bin(o, a, b) => {
-                    let x = st[a as usize];
-                    let y = st[b as usize];
-                    st[a as usize] = match o {
-                        0 => x + y,
-                        1 => x - y,
-                        2 => x * y,
-                        _ => x / y,
-                    };
-                }
-                SOp::Un(o, slot) => {
-                    let slot = slot as usize;
-                    st[slot] = match o {
-                        0 => -st[slot],
-                        1 => st[slot].trunc(),
-                        _ => st[slot].floor(),
-                    };
-                }
-                SOp::Mod(a, b) => {
-                    let x = st[a as usize];
-                    let y = st[b as usize];
-                    // Same formula (and epsilon) as the scalar fast path; the
-                    // plan only admits programs whose arena operands stay
-                    // inside the exact integer range, where this is
-                    // bit-identical to `x % y`.
-                    st[a as usize] = x - y * (x / y + 1e-9).floor();
-                }
-                SOp::CopyAt(src, dst) => st[dst as usize] = st[src as usize],
-                SOp::Exch2(i, j) => st.swap(i as usize, j as usize),
-            }
-        }
+        exec_simd_ops(simd, plan, st);
         let mut out = [f64x4::splat(simd, 0.0); 4];
         let base = self.simd_out.len() - n_out;
         for k in 0..n_out {
@@ -850,8 +1083,13 @@ impl Func4 {
                         Op::Ge => bin(st, |a, b| (a >= b) as usize as f64)?,
                         Op::Eq => bin(st, |a, b| (a == b) as usize as f64)?,
                         Op::Ne => bin(st, |a, b| (a != b) as usize as f64)?,
-                        Op::And => bin(st, |a, b| (a != 0.0 && b != 0.0) as usize as f64)?,
-                        Op::Or => bin(st, |a, b| (a != 0.0 || b != 0.0) as usize as f64)?,
+                        Op::And => {
+                            bin(st, |a, b| ((a.trunc() as i64) & (b.trunc() as i64)) as f64)?
+                        }
+                        Op::Or => bin(st, |a, b| ((a.trunc() as i64) | (b.trunc() as i64)) as f64)?,
+                        Op::Xor => {
+                            bin(st, |a, b| ((a.trunc() as i64) ^ (b.trunc() as i64)) as f64)?
+                        }
                         Op::Not => un(st, |a| (a == 0.0) as usize as f64)?,
                         Op::Dup => {
                             let a = *st
@@ -901,8 +1139,10 @@ impl Func4 {
                             if n > len {
                                 return Err(Error("copy count exceeds stack".into()));
                             }
-                            let copied: Vec<f64> = st[len - n..].to_vec();
-                            st.extend(copied);
+                            if len.saturating_add(n) > MAX_STACK {
+                                return Err(Error("function stack overflow".into()));
+                            }
+                            st.extend_from_within(len - n..len);
                         }
                         Op::Cvi => un(st, |a| a.trunc())?,
                         Op::Cvr => un(st, |a| a)?,
@@ -929,6 +1169,153 @@ impl Func4 {
         let base = st.len() - n_out;
         out.extend_from_slice(&st[base..]);
         Ok(())
+    }
+}
+
+fn exec_simd_ops<S: Simd>(simd: S, ops: &[SOp], st: &mut [f64x4<S>; SIMD_STACK]) {
+    for op in ops {
+        match op {
+            SOp::Const(v, slot) => st[*slot as usize] = f64x4::splat(simd, *v),
+            SOp::Bin(o, a, b) => {
+                let x = st[*a as usize];
+                let y = st[*b as usize];
+                st[*a as usize] = match o {
+                    0 => x + y,
+                    1 => x - y,
+                    2 => x * y,
+                    3 => x / y,
+                    _ => (x / y).trunc(),
+                };
+            }
+            SOp::Un(o, slot) => {
+                let slot = *slot as usize;
+                st[slot] = match o {
+                    0 => -st[slot],
+                    1 => st[slot].trunc(),
+                    2 => st[slot].floor(),
+                    3 => st[slot].abs(),
+                    4 => st[slot].sqrt(),
+                    5 => {
+                        let a = st[slot].to_array();
+                        f64x4::from_slice(
+                            simd,
+                            &[
+                                a[0].to_radians().sin(),
+                                a[1].to_radians().sin(),
+                                a[2].to_radians().sin(),
+                                a[3].to_radians().sin(),
+                            ],
+                        )
+                    }
+                    6 => {
+                        let a = st[slot].to_array();
+                        f64x4::from_slice(
+                            simd,
+                            &[
+                                a[0].to_radians().cos(),
+                                a[1].to_radians().cos(),
+                                a[2].to_radians().cos(),
+                                a[3].to_radians().cos(),
+                            ],
+                        )
+                    }
+                    _ => {
+                        let a = st[slot].to_array();
+                        f64x4::from_slice(
+                            simd,
+                            &[
+                                (a[0] == 0.0) as u8 as f64,
+                                (a[1] == 0.0) as u8 as f64,
+                                (a[2] == 0.0) as u8 as f64,
+                                (a[3] == 0.0) as u8 as f64,
+                            ],
+                        )
+                    }
+                };
+            }
+            SOp::Bit(o, a, b) => {
+                let xa = st[*a as usize].to_array();
+                let xb = st[*b as usize].to_array();
+                let mut r = [0.0f64; 4];
+                for k in 0..4 {
+                    let ia = xa[k].trunc() as i64;
+                    let ib = xb[k].trunc() as i64;
+                    r[k] = match o {
+                        0 => (ia & ib) as f64,
+                        1 => (ia | ib) as f64,
+                        _ => (ia ^ ib) as f64,
+                    };
+                }
+                st[*a as usize] = f64x4::from_slice(simd, &r);
+            }
+            SOp::Cmp(o, a, b) => {
+                let xa = st[*a as usize].to_array();
+                let xb = st[*b as usize].to_array();
+                let mut r = [0.0f64; 4];
+                for k in 0..4 {
+                    let ok = match o {
+                        0 => xa[k] < xb[k],
+                        1 => xa[k] > xb[k],
+                        2 => xa[k] <= xb[k],
+                        3 => xa[k] >= xb[k],
+                        4 => xa[k] == xb[k],
+                        _ => xa[k] != xb[k],
+                    };
+                    r[k] = ok as u8 as f64;
+                }
+                st[*a as usize] = f64x4::from_slice(simd, &r);
+            }
+            SOp::Mod(a, b) => {
+                let x = st[*a as usize];
+                let y = st[*b as usize];
+                st[*a as usize] = x - y * (x / y + 1e-9).floor();
+            }
+            SOp::ModConst(a, y, inv) => {
+                let x = st[*a as usize];
+                let yv = f64x4::splat(simd, *y);
+                let invv = f64x4::splat(simd, *inv);
+                st[*a as usize] = x - yv * (x * invv + 1e-9).floor();
+            }
+            SOp::CopyAt(src, dst) => st[*dst as usize] = st[*src as usize],
+            SOp::Exch2(i, j) => st.swap(*i as usize, *j as usize),
+            SOp::RepeatIf {
+                cond_slot,
+                cond_ops,
+                body_ops,
+                repeat,
+            } => {
+                let mut active: u8 = 0b1111;
+                let mut tmp = *st;
+                for _ in 0..*repeat {
+                    exec_simd_ops(simd, cond_ops, st);
+                    let cv = st[*cond_slot as usize].to_array();
+                    for (k, &c) in cv.iter().enumerate() {
+                        if c == 0.0 {
+                            active &= !(1 << k);
+                        }
+                    }
+                    if active == 0 {
+                        break;
+                    }
+                    if active == 0b1111 {
+                        exec_simd_ops(simd, body_ops, st);
+                    } else {
+                        tmp.copy_from_slice(st);
+                        exec_simd_ops(simd, body_ops, &mut tmp);
+                        for (dst_slot, src_slot) in st.iter_mut().zip(tmp.iter()) {
+                            let mut d_arr = dst_slot.to_array();
+                            let s_arr = src_slot.to_array();
+                            for k in 0..4 {
+                                if (active & (1 << k)) != 0 {
+                                    d_arr[k] = s_arr[k];
+                                }
+                            }
+                            *dst_slot = f64x4::from_slice(simd, &d_arr);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1207,5 +1594,73 @@ mod tests {
         assert!(!Func4::new(b"dup add index", dom).unwrap().simd_safe());
         // Linear program with constant roll/cvi/mod: SIMD-safe.
         assert!(Func4::new(b"2 2 roll cvi 5 mod", dom).unwrap().simd_safe());
+    }
+
+    #[test]
+    fn xor_and_bitwise_match_enigma_twins() {
+        assert_eq!(ev("12 10 and", &[]), vec![8.0]);
+        assert_eq!(ev("12 10 or", &[]), vec![14.0]);
+        assert_eq!(ev("12 10 xor", &[]), vec![6.0]);
+        let dom = &[0.0, 4096.0, 0.0, 4096.0];
+        let prog = b"2 copy add 4095 and xor 17 mod";
+        let f = Func4::new(prog, dom).unwrap();
+        assert!(f.simd_safe(), "enigma twin ops should be SIMD-safe");
+        let level = cached_level();
+        fearless_simd::dispatch!(level, simd => {
+            let mut st = std::array::from_fn(|_| f64x4::splat(simd, 0.0));
+            let mut s1 = Vec::new();
+            let mut o1 = Vec::new();
+            let xs = [13.0, 100.0, 2048.0, 4095.0];
+            let ys = [7.0, 300.0, 1024.0, 1.0];
+            let vx = f64x4::from_slice(simd, &xs);
+            let vy = f64x4::from_slice(simd, &ys);
+            let out = f.eval_simd(&vx, &vy, &mut st, 1).unwrap();
+            let arr = out[0].to_array();
+            for k in 0..4 {
+                f.eval_buf(&[xs[k], ys[k]], 1, &mut s1, &mut o1).unwrap();
+                assert_eq!(arr[k], o1[0], "lane {k}");
+            }
+        });
+    }
+
+    #[test]
+    fn repeat_if_simd_matches_scalar_mandelbrot() {
+        // Unrolled Mandelbrot-style conditional loop with diverging lanes.
+        let dom = &[-2.0, 2.0, -2.0, 2.0];
+        let step = "2 copy dup mul exch dup mul add 4 lt { 2 copy mul 2 mul 3 index add 3 1 roll dup mul exch dup mul sub 4 index add exch 3 -1 roll 1 add 3 1 roll } if ";
+        let mut prog = String::from("0 0 0 ");
+        for _ in 0..16 {
+            prog.push_str(step);
+        }
+        prog.push_str("exch pop exch pop 3 1 roll pop pop 16 div");
+        let f = Func4::new(prog.as_bytes(), dom).unwrap();
+        assert!(f.simd_safe(), "RepeatIf loop should be SIMD-safe");
+        let level = cached_level();
+        fearless_simd::dispatch!(level, simd => {
+            let mut st = std::array::from_fn(|_| f64x4::splat(simd, 0.0));
+            let mut s1 = Vec::new();
+            let mut o1 = Vec::new();
+            // Mix inside (0, 0), boundary (-1, 0), and fast-escaping (1.8, 1.8) lanes.
+            let xs = [0.0, -1.0, 1.8, 0.3];
+            let ys = [0.0, 0.0, 1.8, 0.5];
+            let vx = f64x4::from_slice(simd, &xs);
+            let vy = f64x4::from_slice(simd, &ys);
+            let out = f.eval_simd(&vx, &vy, &mut st, 1).unwrap();
+            let arr = out[0].to_array();
+            for k in 0..4 {
+                f.eval_buf(&[xs[k], ys[k]], 1, &mut s1, &mut o1).unwrap();
+                assert_eq!(arr[k].to_bits(), o1[0].to_bits(), "lane {k}");
+            }
+        });
+    }
+
+    #[test]
+    fn ps4_copia_doble_hits_stack_cap_fast() {
+        let mut prog = String::from("1 1 ");
+        for k in 1..=30 {
+            prog.push_str(&format!("{} copy ", 1usize << k));
+        }
+        let f = Func4::new(prog.as_bytes(), &[]).unwrap();
+        assert!(f.eval(&[0.0, 0.0], 1).is_err());
     }
 }

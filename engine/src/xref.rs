@@ -139,36 +139,50 @@ fn parse_table(d: &[u8], off: usize) -> Result<Section> {
             off += 20;
             let obj_off = std::str::from_utf8(&ent[0..10])
                 .ok()
-                .and_then(|s| s.parse::<u64>().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
                 .unwrap_or(0);
             let gen = std::str::from_utf8(&ent[11..16])
                 .ok()
-                .and_then(|s| s.parse::<u16>().ok())
+                .and_then(|s| s.trim().parse::<u16>().ok())
                 .unwrap_or(0);
-            // Only real objects are stored; Free is the default for missing.
-            if !(ent[17] == b'n' && obj_off != 0) {
-                continue;
+            let num = (start as u32).saturating_add(i as u32);
+            if ent[17] == b'n' && obj_off != 0 {
+                items.push((num, Entry::Norm { off: obj_off, gen }));
+            } else if ent[17] == b'f' {
+                items.push((num, Entry::Free));
             }
-            items.push((
-                (start as u32).saturating_add(i as u32),
-                Entry::Norm { off: obj_off, gen },
-            ));
         }
     }
-    // Trailer dict (if present) carries /Root.
+    // Trailer dict (if present) carries /Root, /Prev, /XRefStm, /Encrypt.
     let mut root = None;
+    let mut prev = None;
     let after = skip_ws(d, off);
     if d[after..].starts_with(b"trailer") {
         let mut p = Parser::new(&d[(after + 7).min(d.len())..]);
         if let Some(Val::Dict(dict)) = p.next_val() {
+            if matches!(dict.get(b"Encrypt"), Some(v) if !matches!(v, Val::Null)) {
+                return Err(Error("encrypted PDF unsupported".into()));
+            }
             root = dict.get_ref(b"Root").map(|(n, _)| n);
+            prev = match dict.get(b"Prev") {
+                Some(Val::Int(v)) if *v >= 0 => Some(*v as u64),
+                _ => None,
+            };
+            // Hybrid-reference PDFs (ISO 32000-1 §7.5.8.4): /XRefStm points to a
+            // companion cross-reference stream for this section.
+            if let Some(Val::Int(xoff)) = dict.get(b"XRefStm") {
+                if *xoff >= 0 && (*xoff as usize) < d.len() {
+                    if let Ok(xsec) = parse_xref_stream(d, *xoff as usize) {
+                        items.extend(xsec.items);
+                        if root.is_none() {
+                            root = xsec.root;
+                        }
+                    }
+                }
+            }
         }
     }
-    Ok(Section {
-        items,
-        prev: None,
-        root,
-    })
+    Ok(Section { items, prev, root })
 }
 
 fn parse_section(d: &[u8], off: usize) -> Result<Section> {
@@ -195,6 +209,9 @@ fn parse_xref_stream(d: &[u8], off: usize) -> Result<Section> {
     };
     if !matches!(dict.get(b"Type"), Some(Val::Name(n)) if &**n == b"XRef") {
         return Err(Error("xref object missing /Type /XRef".into()));
+    }
+    if matches!(dict.get(b"Encrypt"), Some(v) if !matches!(v, Val::Null)) {
+        return Err(Error("encrypted PDF unsupported".into()));
     }
     let size = dict
         .get_int(b"Size")
@@ -251,16 +268,7 @@ fn parse_xref_stream(d: &[u8], off: usize) -> Result<Section> {
         }
         None => vec![(0, size)],
     };
-    match dict.get(b"Filter") {
-        None => {}
-        Some(Val::Name(n)) if &**n == b"FlateDecode" => {}
-        Some(Val::Array(a))
-            if a.len() == 1 && matches!(&a[0], Val::Name(n) if &**n == b"FlateDecode") => {}
-        _ => return Err(Error("unsupported xref stream filter".into())),
-    }
-    if dict.contains_key(b"DecodeParms") {
-        return Err(Error("xref stream with DecodeParms unsupported".into()));
-    }
+    let (filters, parms) = decompress::filter_chain(dict);
     let Some(len) = dict
         .get_int(b"Length")
         .filter(|l| *l >= 0)
@@ -280,7 +288,7 @@ fn parse_xref_stream(d: &[u8], off: usize) -> Result<Section> {
     if end > d.len() {
         return Err(Error("xref stream length beyond EOF".into()));
     }
-    let raw = decompress::flate_limited(&d[start..end], XREF_FLATE_BUDGET)?;
+    let raw = decompress::apply_chain(&d[start..end], &filters, &parms, XREF_FLATE_BUDGET)?;
     let entry_size: usize = w
         .iter()
         .try_fold(0usize, |acc, &x| acc.checked_add(x))
@@ -294,8 +302,8 @@ fn parse_xref_stream(d: &[u8], off: usize) -> Result<Section> {
             }
             let (t, f1, f2) = decode_row(&raw[pos..pos + entry_size], w);
             pos += entry_size;
-            // Only real objects are stored; type 0 (Free) is the default.
             let e = match t {
+                0 => Entry::Free,
                 1 => Entry::Norm {
                     off: f1,
                     gen: f2 as u16,

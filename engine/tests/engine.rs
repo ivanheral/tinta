@@ -39,11 +39,15 @@ fn build_table_pdf(objects: &[(u32, Vec<u8>)], root: u32) -> Vec<u8> {
     }
     let xref_off = out.len();
     let max_num = objects.iter().map(|(n, _)| *n).max().unwrap() + 1;
+    let mut table: Vec<Option<usize>> = vec![None; max_num as usize];
+    for &(n, off) in &offsets {
+        table[n as usize] = Some(off);
+    }
     out.extend_from_slice(format!("xref\n0 {max_num}\n").as_bytes());
     out.extend_from_slice(b"0000000000 65535 f \n");
-    for i in 1..max_num {
-        match offsets.iter().find(|(n, _)| *n == i) {
-            Some((_, off)) => out.extend_from_slice(format!("{:010} 00000 n \n", off).as_bytes()),
+    for &entry in table.iter().take(max_num as usize).skip(1) {
+        match entry {
+            Some(off) => out.extend_from_slice(format!("{:010} 00000 n \n", off).as_bytes()),
             None => out.extend_from_slice(b"0000000000 65535 f \n"),
         }
     }
@@ -452,6 +456,7 @@ fn page_contents_extracts_streams() {
     std::fs::write(&path, build_table_pdf(&objects, 1)).unwrap();
     let doc = Doc::open(&path).unwrap();
     let mut want = raw_a.to_vec();
+    want.push(b'\n');
     want.extend_from_slice(raw_b);
     assert_eq!(doc.page_contents(0).unwrap(), want);
     std::fs::remove_file(&path).ok();

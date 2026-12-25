@@ -158,15 +158,17 @@ fn resolve_function(store: &Store, v: &Val) -> Result<Option<ShadeFunc>> {
     let ftype = dict.get_int(b"FunctionType").unwrap_or(4);
     if ftype == 2 {
         // Exponential interpolation: C0 / C1 / N live in the dict (no stream
-        // body). Gradient input is the normalized [0, 1] parameter.
-        let c0 = num_array_any(dict, b"C0")?;
-        let c1 = num_array_any(dict, b"C1")?;
+        // body). Per ISO 32000-1 §7.10.3.2, /C0 defaults to [0.0] and /C1 to [1.0].
+        let c0_raw = num_array_any(dict, b"C0")?;
+        let c1_raw = num_array_any(dict, b"C1")?;
+        let c0 = if c0_raw.is_empty() { vec![0.0] } else { c0_raw };
+        let c1 = if c1_raw.is_empty() { vec![1.0] } else { c1_raw };
         let n = dict
             .get(b"N")
             .and_then(Val::as_f64)
             .ok_or_else(|| Error("function /N missing".to_string()))?;
-        if c0.is_empty() || c0.len() != c1.len() {
-            return Err(Error("function /C0 /C1 malformed".into()));
+        if c0.len() != c1.len() {
+            return Err(Error("function /C0 /C1 length mismatch".into()));
         }
         return Ok(Some(ShadeFunc::Exponential(Func2 { c0, c1, n })));
     }
@@ -427,15 +429,37 @@ fn parse_mesh(d: &Dict, inline: Option<&[u8]>, comps: usize) -> Result<MeshData>
             decode_at(&decode, 2).1,
         );
         coords.push((x as f32, y as f32));
-        let mut c = [0u8; 3];
-        for (k, slot) in c.iter_mut().enumerate().take(comps.min(3)) {
-            let (lo, hi) = decode_at(&decode, 4 + k * 2);
-            let v = map_sample(r.read(bcomp)?, bcomp, lo, hi);
-            *slot = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-        }
-        for _ in 3..comps {
-            r.read(bcomp)?; // CMYK cyan..black beyond RGB: dropped
-        }
+        let c = match comps {
+            1 => {
+                let (lo, hi) = decode_at(&decode, 4);
+                let g = (map_sample(r.read(bcomp)?, bcomp, lo, hi).clamp(0.0, 1.0) * 255.0).round()
+                    as u8;
+                [g, g, g]
+            }
+            3 => {
+                let mut rgb = [0u8; 3];
+                for (k, slot) in rgb.iter_mut().enumerate() {
+                    let (lo, hi) = decode_at(&decode, 4 + k * 2);
+                    let v = map_sample(r.read(bcomp)?, bcomp, lo, hi);
+                    *slot = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+                rgb
+            }
+            4 => {
+                let mut cmyk = [0.0f64; 4];
+                for (k, slot) in cmyk.iter_mut().enumerate() {
+                    let (lo, hi) = decode_at(&decode, 4 + k * 2);
+                    *slot = map_sample(r.read(bcomp)?, bcomp, lo, hi).clamp(0.0, 1.0);
+                }
+                let k1 = 1.0 - cmyk[3];
+                [
+                    (((1.0 - cmyk[0]) * k1).clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (((1.0 - cmyk[1]) * k1).clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (((1.0 - cmyk[2]) * k1).clamp(0.0, 1.0) * 255.0).round() as u8,
+                ]
+            }
+            _ => return Err(Error("unsupported mesh component count".into())),
+        };
         colors.push(c);
     }
     Ok(MeshData {
@@ -447,11 +471,10 @@ fn parse_mesh(d: &Dict, inline: Option<&[u8]>, comps: usize) -> Result<MeshData>
 
 /// Resolve a `/Resources/Shading` dictionary into compiled specs.
 pub fn shadings_from_res(store: &Store, res: &Val) -> Result<Vec<Shading>> {
-    let Some(dict) = res
-        .as_dict()
-        .and_then(|d| d.get(b"Shading"))
-        .and_then(|s| s.as_dict())
-    else {
+    let Some(sub) = crate::pages::res_subdict(store, res, b"Shading")? else {
+        return Ok(Vec::new());
+    };
+    let Some(dict) = sub.as_dict() else {
         return Ok(Vec::new());
     };
     let mut out = Vec::new();

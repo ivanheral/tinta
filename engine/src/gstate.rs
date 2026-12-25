@@ -32,29 +32,32 @@ pub const BM_SATURATION: u8 = 13;
 pub const BM_COLOR: u8 = 14;
 pub const BM_LUMINOSITY: u8 = 15;
 
-/// Map a `/BM` name to its id. Unknown names become `BM_NORMAL` (treated as
-/// source-over); the caller compares against `BM_NORMAL` to decide whether to
-/// fall back.
-pub fn blend_id(name: &[u8]) -> u8 {
+/// Map a `/BM` name to its id (`None` if unknown).
+pub fn blend_id_opt(name: &[u8]) -> Option<u8> {
     match name {
-        b"Normal" | b"Compatible" => BM_NORMAL,
-        b"Multiply" => BM_MULTIPLY,
-        b"Screen" => BM_SCREEN,
-        b"Overlay" => BM_OVERLAY,
-        b"Darken" => BM_DARKEN,
-        b"Lighten" => BM_LIGHTEN,
-        b"ColorDodge" => BM_COLOR_DODGE,
-        b"ColorBurn" => BM_COLOR_BURN,
-        b"HardLight" => BM_HARD_LIGHT,
-        b"SoftLight" => BM_SOFT_LIGHT,
-        b"Difference" => BM_DIFFERENCE,
-        b"Exclusion" => BM_EXCLUSION,
-        b"Hue" => BM_HUE,
-        b"Saturation" => BM_SATURATION,
-        b"Color" => BM_COLOR,
-        b"Luminosity" => BM_LUMINOSITY,
-        _ => BM_NORMAL,
+        b"Normal" | b"Compatible" => Some(BM_NORMAL),
+        b"Multiply" => Some(BM_MULTIPLY),
+        b"Screen" => Some(BM_SCREEN),
+        b"Overlay" => Some(BM_OVERLAY),
+        b"Darken" => Some(BM_DARKEN),
+        b"Lighten" => Some(BM_LIGHTEN),
+        b"ColorDodge" => Some(BM_COLOR_DODGE),
+        b"ColorBurn" => Some(BM_COLOR_BURN),
+        b"HardLight" => Some(BM_HARD_LIGHT),
+        b"SoftLight" => Some(BM_SOFT_LIGHT),
+        b"Difference" => Some(BM_DIFFERENCE),
+        b"Exclusion" => Some(BM_EXCLUSION),
+        b"Hue" => Some(BM_HUE),
+        b"Saturation" => Some(BM_SATURATION),
+        b"Color" => Some(BM_COLOR),
+        b"Luminosity" => Some(BM_LUMINOSITY),
+        _ => None,
     }
+}
+
+/// Map a `/BM` name to its id. Unknown names become `BM_NORMAL`.
+pub fn blend_id(name: &[u8]) -> u8 {
+    blend_id_opt(name).unwrap_or(BM_NORMAL)
 }
 
 /// Whether a blend mode uses a separable (per-channel) formula the engine can
@@ -100,7 +103,42 @@ pub struct ExtGState {
     pub smask: Option<SoftMask>,
 }
 
-fn gstate_from_dict(name: Vec<u8>, d: &Dict) -> ExtGState {
+fn gstate_from_dict(name: Vec<u8>, d: &Dict) -> Option<ExtGState> {
+    // Strict fallback contract: if the ExtGState sets properties the engine
+    // does not implement yet (stroke width/cap/join/dash/font/overprint/AIS),
+    // omit it so `gs` errors and falls back to MuPDF instead of silently ignoring.
+    for key in [
+        &b"Font"[..],
+        b"LW",
+        b"LC",
+        b"LJ",
+        b"ML",
+        b"D",
+        b"RI",
+        b"FL",
+        b"SM",
+        b"SA",
+        b"BG",
+        b"BG2",
+        b"UCR",
+        b"UCR2",
+        b"TR",
+        b"TR2",
+        b"HT",
+    ] {
+        if d.contains_key(key) {
+            return None;
+        }
+    }
+    if d.get(b"AIS").and_then(Val::as_bool) == Some(true)
+        || d.get(b"TK").and_then(Val::as_bool) == Some(false)
+        || d.get(b"OP").and_then(Val::as_bool) == Some(true)
+        || d.get(b"op").and_then(Val::as_bool) == Some(true)
+        || d.get_int(b"OPM").unwrap_or(0) != 0
+    {
+        return None;
+    }
+
     let mut fill_alpha = 1.0;
     let mut fill_alpha_set = false;
     if let Some(v) = d.get(b"ca").and_then(Val::as_f64) {
@@ -114,19 +152,46 @@ fn gstate_from_dict(name: Vec<u8>, d: &Dict) -> ExtGState {
         stroke_alpha_set = true;
     }
     let bm = match d.get(b"BM") {
-        Some(Val::Name(n)) => blend_id(n.as_ref()),
-        _ => BM_NORMAL,
+        None => BM_NORMAL,
+        Some(Val::Name(n)) => blend_id_opt(n.as_ref())?,
+        Some(Val::Array(arr)) => {
+            // ISO 32000-1 §11.3.5: pick the first recognized blend mode in the array.
+            let mut found = None;
+            for item in arr {
+                if let Val::Name(n) = item {
+                    if let Some(id) = blend_id_opt(n.as_ref()) {
+                        found = Some(id);
+                        break;
+                    }
+                }
+            }
+            found?
+        }
+        Some(_) => return None,
     };
-    let smask = d.get(b"SMask").and_then(|v| {
-        let sd = v.as_dict()?;
-        let g = sd.get_ref(b"G")?.0;
-        let s = match sd.get(b"S") {
-            Some(Val::Name(n)) if n.as_ref() == b"Alpha" => 1,
-            _ => 0, // Luminosity (default)
-        };
-        Some(SoftMask { g, s, form: None })
-    });
-    ExtGState {
+    let smask = match d.get(b"SMask") {
+        None | Some(Val::Name(_)) => None, // /SMask /None -> no soft mask
+        Some(v) => {
+            let sd = v.as_dict()?;
+            // /TR (transfer function) or /BC (backdrop color) on /SMask are not
+            // yet implemented natively: omit so `gs` triggers MuPDF fallback.
+            if let Some(tr) = sd.get(b"TR") {
+                if !matches!(tr, Val::Name(n) if n.as_ref() == b"Identity") {
+                    return None;
+                }
+            }
+            if sd.contains_key(b"BC") {
+                return None;
+            }
+            let g = sd.get_ref(b"G")?.0;
+            let s = match sd.get(b"S") {
+                Some(Val::Name(n)) if n.as_ref() == b"Alpha" => 1,
+                _ => 0, // Luminosity (default)
+            };
+            Some(SoftMask { g, s, form: None })
+        }
+    };
+    Some(ExtGState {
         name,
         fill_alpha,
         fill_alpha_set,
@@ -134,17 +199,16 @@ fn gstate_from_dict(name: Vec<u8>, d: &Dict) -> ExtGState {
         stroke_alpha_set,
         bm,
         smask,
-    }
+    })
 }
 
 /// Resolve a `/Resources/ExtGState` dictionary into compiled specs. `depth`
 /// caps the `/SMask /G` source recursion (see `xobject::resolve_form`).
 pub fn gstates_from_res(store: &Store, res: &Val, depth: usize) -> Result<Vec<ExtGState>> {
-    let Some(dict) = res
-        .as_dict()
-        .and_then(|d| d.get(b"ExtGState"))
-        .and_then(|s| s.as_dict())
-    else {
+    let Some(sub) = crate::pages::res_subdict(store, res, b"ExtGState")? else {
+        return Ok(Vec::new());
+    };
+    let Some(dict) = sub.as_dict() else {
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
@@ -159,12 +223,12 @@ pub fn gstates_from_res(store: &Store, res: &Val, depth: usize) -> Result<Vec<Ex
         let Some(d) = obj.as_dict() else {
             return Err(Error("ExtGState entry is not a dict".into()));
         };
-        let mut es = gstate_from_dict(name.as_ref().to_vec(), d);
-        // Resolve the /SMask /G source now (it is an object reference, not a name).
+        let Some(mut es) = gstate_from_dict(name.as_ref().to_vec(), d) else {
+            continue;
+        };
+        // Resolve the /SMask /G source now; propagate real errors instead of swallowing.
         if let Some(sm) = es.smask.as_mut() {
-            sm.form = crate::xobject::resolve_form_at(store, sm.g, depth + 1)
-                .ok()
-                .flatten();
+            sm.form = crate::xobject::resolve_form_at(store, sm.g, depth + 1)?;
         }
         out.push(es);
     }

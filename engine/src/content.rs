@@ -42,10 +42,15 @@ pub fn page_contents(store: &Store, pn: u32) -> Result<Vec<u8>> {
             for it in items {
                 if let Val::Ref(rn, _) = it {
                     let s = decode_stream(store, *rn)?;
-                    // Cumulative global budget: a page with many streams must
-                    // not bypass the per-stream cap.
-                    if out.len().saturating_add(s.len()) > CONTENT_BUDGET {
+                    // Separate concatenated content streams with a newline (ISO
+                    // 32000-1 §7.8.2): adjacent tokens must never fuse across
+                    // stream boundaries (e.g. `n` + `0.3` -> `n0.3`).
+                    let sep = usize::from(!out.is_empty() && !s.is_empty());
+                    if out.len().saturating_add(sep).saturating_add(s.len()) > CONTENT_BUDGET {
                         return Err(Error("page content exceeds budget".into()));
+                    }
+                    if sep != 0 {
+                        out.push(b'\n');
                     }
                     out.extend_from_slice(&s);
                 }

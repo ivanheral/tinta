@@ -7,8 +7,9 @@
 //! egui 0.38 note: `eframe::App` splits work in `logic()` (input/state, gets
 //! the `Context`) and `ui()` (painting, gets a root `&mut Ui`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::mpsc;
 
 use eframe::egui;
 
@@ -24,11 +25,15 @@ use crate::ui;
 /// Logical px between stacked pages.
 const PAGE_GAP: f32 = 16.0;
 /// Total RGBA bytes kept in the texture cache.
-const TEX_BUDGET: usize = 48 * 1024 * 1024;
+const TEX_BUDGET: usize = 256 * 1024 * 1024;
 /// Hard cap on cached page textures.
-const MAX_CACHED: usize = 10;
-/// Cap rendered texture width (guards 4K+ buffers; LINEAR upscale beyond).
-const MAX_TEX_W: u32 = 2560;
+const MAX_CACHED: usize = 24;
+/// Cap rendered full-page texture width; beyond this viewport tiling takes over.
+const MAX_TEX_W: u32 = 4096;
+/// Cap on the sparse page-size cache for huge documents.
+const SIZE_CACHE_CAP: usize = 2048;
+/// Tile size alignment for high-zoom cropped renders (reduces re-renders while panning).
+const HIGH_ZOOM_QUANT: i32 = 128;
 /// Pages text-scanned per frame while searching (keeps UI responsive).
 const SCAN_PER_FRAME: usize = 6;
 /// Scroll distance of j/k in continuous mode.
@@ -53,6 +58,127 @@ struct CachedPage {
     texture: egui::TextureHandle,
     bytes: usize,
     used: u64,
+}
+
+type RenderKey = (usize, u32, bool, Option<(i32, i32, u32, u32)>);
+
+struct RenderReq {
+    doc_gen: u64,
+    page: usize,
+    target_w: u32,
+    night: bool,
+    crop: Option<(i32, i32, u32, u32)>,
+}
+
+struct RenderRes {
+    doc_gen: u64,
+    key: RenderKey,
+    pixels: Vec<u8>,
+    w: u32,
+    h: u32,
+    error: Option<String>,
+}
+
+enum WorkerCmd {
+    Open(u64, PathBuf),
+    Render(RenderReq),
+}
+
+struct RenderWorker {
+    tx: mpsc::Sender<WorkerCmd>,
+    rx: mpsc::Receiver<RenderRes>,
+}
+
+impl RenderWorker {
+    fn spawn(ctx: egui::Context) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+        let (res_tx, res_rx) = mpsc::channel::<RenderRes>();
+        std::thread::spawn(move || {
+            let mut cur_gen = 0u64;
+            let mut cur_doc: Option<PdfDoc> = None;
+            while let Ok(first_cmd) = cmd_rx.recv() {
+                let mut batch = vec![first_cmd];
+                while let Ok(next) = cmd_rx.try_recv() {
+                    batch.push(next);
+                }
+                let mut pending: Vec<RenderReq> = Vec::new();
+                for cmd in batch {
+                    match cmd {
+                        WorkerCmd::Open(gen, path) => {
+                            cur_gen = gen;
+                            cur_doc = PdfDoc::open(&path).ok();
+                            pending.clear();
+                        }
+                        WorkerCmd::Render(req) => {
+                            if req.doc_gen == cur_gen {
+                                pending.push(req);
+                            }
+                        }
+                    }
+                }
+                for req in pending {
+                    if req.doc_gen != cur_gen {
+                        continue;
+                    }
+                    let key = (req.page, req.target_w, req.night, req.crop);
+                    let res = match cur_doc.as_ref() {
+                        Some(doc) => match req.crop {
+                            Some(c) => doc.render_region_rgba(req.page, req.target_w, c),
+                            None => doc.render_rgba(req.page, req.target_w),
+                        },
+                        None => Err(anyhow::anyhow!("no document loaded on render worker")),
+                    };
+                    let msg = match res {
+                        Ok((mut pixels, w, h)) => {
+                            if req.night {
+                                apply_night_filter(&mut pixels);
+                            }
+                            RenderRes {
+                                doc_gen: req.doc_gen,
+                                key,
+                                pixels,
+                                w,
+                                h,
+                                error: None,
+                            }
+                        }
+                        Err(e) => RenderRes {
+                            doc_gen: req.doc_gen,
+                            key,
+                            pixels: Vec::new(),
+                            w: 0,
+                            h: 0,
+                            error: Some(e.to_string()),
+                        },
+                    };
+                    if res_tx.send(msg).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        });
+        Self {
+            tx: cmd_tx,
+            rx: res_rx,
+        }
+    }
+}
+
+/// Hue-preserving luminance inversion for Night reading mode.
+fn apply_night_filter(rgba: &mut [u8]) {
+    for px in rgba.chunks_exact_mut(4) {
+        let (r, g, b) = (px[0] as i32, px[1] as i32, px[2] as i32);
+        let mx = r.max(g).max(b);
+        let mn = r.min(g).min(b);
+        let shift = 255 - (mx + mn);
+        let ir = (r + shift).clamp(0, 255);
+        let ig = (g + shift).clamp(0, 255);
+        let ib = (b + shift).clamp(0, 255);
+        px[0] = (24 + (ir * 204) / 255) as u8;
+        px[1] = (24 + (ig * 204) / 255) as u8;
+        px[2] = (24 + (ib * 204) / 255) as u8;
+    }
 }
 
 /// Active text selection: PDF-point rectangle on one page + extracted text.
@@ -105,7 +231,10 @@ pub struct TintaApp {
     content_origin: Option<egui::Pos2>,
     content_rect: Option<egui::Rect>,
 
-    cache: HashMap<(usize, u32), CachedPage>,
+    cache: HashMap<RenderKey, CachedPage>,
+    inflight: HashSet<RenderKey>,
+    worker: Option<RenderWorker>,
+    doc_gen: u64,
     clock: u64,
     /// Frame of the last state write (debounces the scroll hot path).
     last_persist: u64,
@@ -177,6 +306,9 @@ impl TintaApp {
             content_origin: None,
             content_rect: None,
             cache: HashMap::new(),
+            inflight: HashSet::new(),
+            worker: None,
+            doc_gen: 0,
             clock: 0,
             last_persist: 0,
             outline: Vec::new(),
@@ -253,12 +385,41 @@ impl TintaApp {
         y.max(0.0)
     }
 
+    fn estimate_suffix(&self, last: usize, avail_w: f32, ppp: f32) -> f32 {
+        if last >= self.page_count {
+            return 0.0;
+        }
+        let eff_w = if self.mode == ViewMode::Book {
+            ((avail_w - PAGE_GAP) / 2.0).max(1.0)
+        } else {
+            avail_w
+        };
+        let default_h = layout::page_size(
+            self.default_size.0,
+            self.default_size.1,
+            eff_w,
+            &self.zoom,
+            ppp,
+        )
+        .1;
+        let rem = self.page_count - last;
+        let rows = if self.mode == ViewMode::Book {
+            rem.div_ceil(2)
+        } else {
+            rem
+        };
+        (default_h + PAGE_GAP) * rows as f32
+    }
+
     /// Fill the lazy size cache for `[first, last)` by querying the
     /// document (the engine answers without MuPDF's recursive tree walk).
     fn refresh_lazy_sizes(&mut self, first: usize, last: usize) {
         let Some(doc) = self.doc.as_ref() else {
             return;
         };
+        if self.size_cache.len() > SIZE_CACHE_CAP {
+            self.size_cache.clear();
+        }
         for i in first..last {
             if self.size_cache.contains_key(&i) {
                 continue;
@@ -331,6 +492,12 @@ impl TintaApp {
                     None => Zoom::FitWidth,
                 };
                 self.cache.clear();
+                self.inflight.clear();
+                self.doc_gen += 1;
+                let source = doc.source().to_path_buf();
+                if let Some(w) = &self.worker {
+                    let _ = w.tx.send(WorkerCmd::Open(self.doc_gen, source));
+                }
                 self.selection = None;
                 self.search.close();
                 self.state.push_recent(&path.display().to_string());
@@ -430,6 +597,7 @@ impl TintaApp {
             .map(|l| (l.total_h - self.viewport_h).max(0.0))
             .unwrap_or(0.0);
         self.scroll_y = (self.scroll_y + dy).clamp(0.0, max);
+        self.force_scroll = Some(self.scroll_y);
     }
 
     fn goto_page(&mut self, index: usize) {
@@ -456,17 +624,21 @@ impl TintaApp {
         self.persist();
     }
 
-    /// Target render width in physical pixels for a page.
-    fn target_pixel_width(&self, index: usize, avail_x: f32, ppp: f32) -> u32 {
+    fn desired_pixel_width(&self, index: usize, avail_x: f32, ppp: f32) -> u32 {
         let (w_pt, _) = self.size_at(index);
         if w_pt <= 0.0 {
             return 1;
         }
+        let eff_w = if self.mode == ViewMode::Book {
+            ((avail_x - PAGE_GAP) / 2.0).max(1.0)
+        } else {
+            avail_x
+        };
         let factor = match self.zoom {
-            Zoom::FitWidth => (avail_x as f64 * ppp as f64) / w_pt,
+            Zoom::FitWidth => (eff_w as f64 * ppp as f64) / w_pt,
             Zoom::Percent(p) => p / 100.0,
         };
-        (((w_pt * factor).round().max(1.0)) as u32).min(MAX_TEX_W)
+        (w_pt * factor).round().max(1.0) as u32
     }
 
     /// Current effective zoom in percent. For `FitWidth`, the width the fit
@@ -486,8 +658,7 @@ impl TintaApp {
         }
     }
 
-    /// Render every visible page missing from the cache, then evict LRU
-    /// entries until the cache fits the byte/count budget.
+    /// Poll completed background renders and request missing visible pages / tiles.
     fn ensure_textures(
         &mut self,
         ctx: &egui::Context,
@@ -498,26 +669,33 @@ impl TintaApp {
         ppp: f32,
     ) {
         let Some(doc) = self.doc.as_ref() else { return };
-        for (k, b) in lay.boxes.iter().enumerate() {
-            let i = lay.first + k;
-            if !(b.bottom() > top && b.y < bottom) {
-                continue;
-            }
-            let tw = self.target_pixel_width(i, avail_x, ppp);
-            let key = (i, tw);
-            if let Some(c) = self.cache.get_mut(&key) {
-                c.used = self.clock;
-                continue;
-            }
-            match doc.render_rgba(i, tw) {
-                Ok((pixels, w, h)) => {
-                    let image =
-                        egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &pixels);
-                    let texture =
-                        ctx.load_texture(format!("page-{i}"), image, egui::TextureOptions::LINEAR);
-                    let bytes = (w as usize) * (h as usize) * 4;
+        if self.worker.is_none() {
+            let w = RenderWorker::spawn(ctx.clone());
+            let _ =
+                w.tx.send(WorkerCmd::Open(self.doc_gen, doc.source().to_path_buf()));
+            self.worker = Some(w);
+        }
+        if let Some(worker) = self.worker.as_ref() {
+            while let Ok(res) = worker.rx.try_recv() {
+                if res.doc_gen != self.doc_gen {
+                    continue;
+                }
+                self.inflight.remove(&res.key);
+                if let Some(err) = res.error {
+                    self.error = Some(err);
+                } else if res.w > 0 && res.h > 0 {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [res.w as usize, res.h as usize],
+                        &res.pixels,
+                    );
+                    let texture = ctx.load_texture(
+                        format!("page-{}-{:?}", res.key.0, res.key.3),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    let bytes = (res.w as usize) * (res.h as usize) * 4;
                     self.cache.insert(
-                        key,
+                        res.key,
                         CachedPage {
                             texture,
                             bytes,
@@ -525,8 +703,49 @@ impl TintaApp {
                         },
                     );
                 }
-                Err(err) => {
-                    self.error = Some(err.to_string());
+            }
+        }
+        let night = self.state.night;
+        let vis_top = self.scroll_y;
+        let vis_bot = self.scroll_y + self.viewport_h;
+        for (k, b) in lay.boxes.iter().enumerate() {
+            let i = lay.first + k;
+            if !(b.bottom() > top && b.y < bottom) {
+                continue;
+            }
+            let ideal_w = self.desired_pixel_width(i, avail_x, ppp);
+            let base_w = ideal_w.min(MAX_TEX_W);
+            let base_key = (i, base_w, night, None);
+            if let Some(c) = self.cache.get_mut(&base_key) {
+                c.used = self.clock;
+            } else if self.inflight.insert(base_key) {
+                if let Some(worker) = self.worker.as_ref() {
+                    let _ = worker.tx.send(WorkerCmd::Render(RenderReq {
+                        doc_gen: self.doc_gen,
+                        page: i,
+                        target_w: base_w,
+                        night,
+                        crop: None,
+                    }));
+                }
+            }
+            // High zoom (> MAX_TEX_W): also request a sharp viewport-clipped tile.
+            if ideal_w > MAX_TEX_W && b.bottom() > vis_top && b.y < vis_bot {
+                if let Some(crop) = self.high_zoom_crop(b, ideal_w, ppp) {
+                    let tile_key = (i, ideal_w, night, Some(crop));
+                    if let Some(c) = self.cache.get_mut(&tile_key) {
+                        c.used = self.clock;
+                    } else if self.inflight.insert(tile_key) {
+                        if let Some(worker) = self.worker.as_ref() {
+                            let _ = worker.tx.send(WorkerCmd::Render(RenderReq {
+                                doc_gen: self.doc_gen,
+                                page: i,
+                                target_w: ideal_w,
+                                night,
+                                crop: Some(crop),
+                            }));
+                        }
+                    }
                 }
             }
         }
@@ -543,6 +762,40 @@ impl TintaApp {
             total = total.saturating_sub(v.1);
             self.cache.remove(&v.0);
         }
+    }
+
+    /// Compute quantized physical-pixel viewport crop over page `b` when scaled
+    /// to `ideal_w > MAX_TEX_W`.
+    fn high_zoom_crop(&self, b: &PageBox, ideal_w: u32, ppp: f32) -> Option<(i32, i32, u32, u32)> {
+        if b.w <= 0.0 || b.h <= 0.0 || self.viewport_w <= 0.0 || self.viewport_h <= 0.0 {
+            return None;
+        }
+        let total_h_px = (ideal_w as f64 * (b.h / b.w) as f64).round().max(1.0) as i32;
+        let full_w = ideal_w as i32;
+        let vx0 = ((-b.x) / b.w).clamp(0.0, 1.0);
+        let vx1 = ((self.viewport_w - b.x) / b.w).clamp(0.0, 1.0);
+        let vy0 = ((self.scroll_y - b.y) / b.h).clamp(0.0, 1.0);
+        let vy1 = ((self.scroll_y + self.viewport_h - b.y) / b.h).clamp(0.0, 1.0);
+        if vx1 <= vx0 || vy1 <= vy0 {
+            return None;
+        }
+        let px0 = ((vx0 * full_w as f32).floor() as i32 / HIGH_ZOOM_QUANT * HIGH_ZOOM_QUANT).max(0);
+        let py0 =
+            ((vy0 * total_h_px as f32).floor() as i32 / HIGH_ZOOM_QUANT * HIGH_ZOOM_QUANT).max(0);
+        let px1 = (((vx1 * full_w as f32).ceil() as i32 + HIGH_ZOOM_QUANT - 1) / HIGH_ZOOM_QUANT
+            * HIGH_ZOOM_QUANT)
+            .min(full_w);
+        let py1 = (((vy1 * total_h_px as f32).ceil() as i32 + HIGH_ZOOM_QUANT - 1)
+            / HIGH_ZOOM_QUANT
+            * HIGH_ZOOM_QUANT)
+            .min(total_h_px);
+        let cw = (px1 - px0).max(0) as u32;
+        let ch = (py1 - py0).max(0) as u32;
+        let max_tile_side = (self.viewport_w.max(self.viewport_h) * ppp * 2.0) as u32;
+        if cw == 0 || ch == 0 || cw > max_tile_side.max(2048) || ch > max_tile_side.max(2048) {
+            return None;
+        }
+        Some((px0, py0, cw, ch))
     }
 
     /// Screen position -> (page, PDF point), when over a page box.
@@ -650,7 +903,7 @@ impl TintaApp {
     }
 
     /// Drive the incremental search scan (a few pages per frame).
-    fn drive_search_scan(&mut self) {
+    fn drive_search_scan(&mut self, ctx: &egui::Context) {
         if !self.search.scanning {
             return;
         }
@@ -681,6 +934,8 @@ impl TintaApp {
             } else {
                 self.set_hint("No results".into());
             }
+        } else {
+            ctx.request_repaint();
         }
     }
 
@@ -992,7 +1247,7 @@ impl eframe::App for TintaApp {
             }
         }
         self.update_pointer(ctx);
-        self.drive_search_scan();
+        self.drive_search_scan(ctx);
         self.update_page_index();
     }
 
@@ -1173,12 +1428,13 @@ impl eframe::App for TintaApp {
                     egui::RichText::new("Outline").strong().size(15.0),
                 );
                 ui.add_space(6.0);
+                let row_h = ui.spacing().interact_size.y;
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
+                    .show_rows(ui, row_h, self.outline.len(), |ui, rows| {
                         let mut target = None;
-                        for (idx, item) in self.outline.iter().enumerate() {
-                            // Unique id per row: duplicate titles must not collide.
+                        for idx in rows {
+                            let item = &self.outline[idx];
                             ui.push_id(idx, |ui| {
                                 ui.indent(item.depth, |ui| {
                                     if ui.selectable_label(false, &item.title).clicked() {
@@ -1279,7 +1535,7 @@ impl eframe::App for TintaApp {
                 0.0
             };
             self.view_sizes = (first..last).map(|i| self.size_at(i)).collect();
-            let lay = layout::compute_window(
+            let mut lay = layout::compute_window(
                 &self.view_sizes,
                 first,
                 prefix_y,
@@ -1289,6 +1545,9 @@ impl eframe::App for TintaApp {
                 ppp,
                 PAGE_GAP,
             );
+            if lazy_doc {
+                lay.total_h += self.estimate_suffix(last, avail.x, ppp);
+            }
             self.layout = Some(lay.clone());
 
             // Apply pending scroll requests (goto page / hit).
@@ -1314,20 +1573,57 @@ impl eframe::App for TintaApp {
             self.ensure_textures(ui.ctx(), &lay, top, bottom, avail.x, ppp);
 
             // Precompute paint data (avoids borrowing self inside the closure).
-            let draw: Vec<(PageBox, Option<egui::TextureHandle>)> = lay
+            let night = self.state.night;
+            let draw: Vec<(
+                PageBox,
+                Option<egui::TextureHandle>,
+                Option<(egui::TextureHandle, egui::Rect)>,
+            )> = lay
                 .boxes
                 .iter()
                 .enumerate()
                 .map(|(k, b)| {
                     let i = lay.first + k;
                     let vis = b.bottom() > top && b.y < bottom;
-                    let tex = if vis {
-                        let tw = self.target_pixel_width(i, avail.x, ppp);
-                        self.cache.get(&(i, tw)).map(|c| c.texture.clone())
+                    if !vis {
+                        return (*b, None, None);
+                    }
+                    let ideal_w = self.desired_pixel_width(i, avail.x, ppp);
+                    let base_w = ideal_w.min(MAX_TEX_W);
+                    // Prefer exact match, else fallback to any cached texture of same page/night.
+                    let base_tex = self
+                        .cache
+                        .get(&(i, base_w, night, None))
+                        .map(|c| c.texture.clone())
+                        .or_else(|| {
+                            self.cache
+                                .iter()
+                                .find(|((pi, _, ni, cr), _)| {
+                                    *pi == i && *ni == night && cr.is_none()
+                                })
+                                .map(|(_, c)| c.texture.clone())
+                        });
+                    let tile_tex = if ideal_w > MAX_TEX_W {
+                        self.high_zoom_crop(b, ideal_w, ppp).and_then(|crop| {
+                            self.cache.get(&(i, ideal_w, night, Some(crop))).map(|c| {
+                                let total_h_px = (ideal_w as f32 * (b.h / b.w)).round().max(1.0);
+                                let rel = egui::Rect::from_min_size(
+                                    egui::pos2(
+                                        (crop.0 as f32 / ideal_w as f32) * b.w,
+                                        (crop.1 as f32 / total_h_px) * b.h,
+                                    ),
+                                    egui::vec2(
+                                        (crop.2 as f32 / ideal_w as f32) * b.w,
+                                        (crop.3 as f32 / total_h_px) * b.h,
+                                    ),
+                                );
+                                (c.texture.clone(), rel)
+                            })
+                        })
                     } else {
                         None
                     };
-                    (*b, tex)
+                    (*b, base_tex, tile_tex)
                 })
                 .collect();
             let hl = self.search.current_hit().map(|h| (h.page, h.quad));
@@ -1355,7 +1651,8 @@ impl eframe::App for TintaApp {
                     egui::Sense::hover(),
                 );
                 let painter = ui.painter();
-                for (b, tex) in &draw {
+                let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                for (b, tex, tile) in &draw {
                     let r = egui::Rect::from_min_size(
                         origin + egui::vec2(b.x, b.y),
                         egui::vec2(b.w, b.h),
@@ -1363,23 +1660,19 @@ impl eframe::App for TintaApp {
                     painter.rect_filled(r.translate(egui::vec2(0.0, 3.0)).expand(2.0), 6.0, shadow);
                     match tex {
                         Some(t) => {
-                            painter.image(
-                                t.id(),
-                                r,
-                                egui::Rect::from_min_max(
-                                    egui::pos2(0.0, 0.0),
-                                    egui::pos2(1.0, 1.0),
-                                ),
-                                egui::Color32::WHITE,
-                            );
+                            painter.image(t.id(), r, uv, egui::Color32::WHITE);
                         }
                         None => {
                             painter.rect_filled(r, 0.0, self.theme.paper());
                         }
                     }
-                }
-                if self.state.night {
-                    painter.rect_filled(area_rect, 0.0, egui::Color32::from_black_alpha(110));
+                    if let Some((tt, rel)) = tile {
+                        let tr = egui::Rect::from_min_size(
+                            origin + egui::vec2(b.x + rel.min.x, b.y + rel.min.y),
+                            rel.size(),
+                        );
+                        painter.image(tt.id(), tr, uv, egui::Color32::WHITE);
+                    }
                 }
                 paint_overlay(
                     painter,

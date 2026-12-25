@@ -3,7 +3,7 @@
 //! bounded by bytes. Indirect chains are depth-guarded; nothing recurses.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -40,6 +40,7 @@ struct CachedStm {
 /// LRU cache of decompressed object streams, bounded by total bytes.
 pub struct StmCache {
     blobs: HashMap<u32, Rc<CachedStm>>,
+    lru: BTreeSet<(u64, u32)>,
     budget: usize,
     used: usize,
     clock: u64,
@@ -49,6 +50,7 @@ impl StmCache {
     pub fn new(budget: usize) -> Self {
         Self {
             blobs: HashMap::new(),
+            lru: BTreeSet::new(),
             budget,
             used: 0,
             clock: 0,
@@ -57,28 +59,29 @@ impl StmCache {
 
     fn get(&mut self, stm: u32) -> Option<Rc<CachedStm>> {
         let c = self.blobs.get(&stm)?;
+        let prev = c.last_used.get();
+        self.lru.remove(&(prev, stm));
         c.last_used.set(self.clock);
+        self.lru.insert((self.clock, stm));
         self.clock += 1;
         Some(Rc::clone(c))
     }
 
     fn put(&mut self, stm: u32, blob: Rc<CachedStm>) {
         blob.last_used.set(self.clock);
-        self.clock += 1;
-        // Replacing an existing key must not double-count its bytes.
+        // Replacing an existing key must not double-count its bytes or leave a stale lru entry.
         if let Some(old) = self.blobs.insert(stm, Rc::clone(&blob)) {
+            self.lru.remove(&(old.last_used.get(), stm));
             self.used = self.used.saturating_sub(old.data.len());
         }
+        self.lru.insert((self.clock, stm));
+        self.clock += 1;
         self.used += blob.data.len();
         while self.used > self.budget {
-            let Some(victim) = self
-                .blobs
-                .iter()
-                .min_by_key(|(_, c)| c.last_used.get())
-                .map(|(k, _)| *k)
-            else {
+            let Some(&(_, victim)) = self.lru.iter().next() else {
                 break;
             };
+            self.lru.pop_first();
             if let Some(c) = self.blobs.remove(&victim) {
                 self.used = self.used.saturating_sub(c.data.len());
             }
@@ -232,15 +235,15 @@ impl<'a> Store<'a> {
                 let start = off + p.pos();
                 let Val::Dict(dict) = &v else { unreachable!() };
                 let len = match dict.get(b"Length") {
-                    Some(Val::Int(i)) if *i >= 0 => Some(*i as u64),
+                    Some(Val::Int(i)) if *i >= 0 => *i as usize,
                     Some(Val::Ref(rn, _)) => self
                         .get_depth(*rn, depth + 1)?
                         .and_then(|lv| lv.as_i64())
                         .filter(|l| *l >= 0)
-                        .map(|l| l as u64),
-                    _ => None,
+                        .ok_or_else(|| Error("stream indirect /Length invalid".into()))?
+                        as usize,
+                    _ => return Err(Error("stream missing valid /Length".into())),
                 };
-                let len = len.unwrap_or(0) as usize;
                 let end = start.saturating_add(len).min(d.len());
                 return Ok(Some(Val::Stream {
                     dict: dict.clone(),

@@ -7,11 +7,13 @@
 //! cannot stream-paint are skipped: `Do` on their names finds nothing and the
 //! caller falls back to MuPDF honestly.
 
-use crate::decompress::{self, STREAM_BUDGET};
+use crate::decompress::{self, FilterParms, STREAM_BUDGET};
 use crate::error::{Error, Result};
+use crate::font::Font;
 use crate::gstate::ExtGState;
 use crate::lex::{Dict, Val};
 use crate::pages::inherit_res;
+use crate::pattern::Pattern;
 use crate::shade::Shading;
 use crate::store::Store;
 use crate::xref::Entry;
@@ -48,6 +50,10 @@ pub struct XObject {
     pub shadings: Vec<Shading>,
     /// The Form's own `/Resources/XObject` image entries.
     pub images: Vec<ImageX>,
+    /// The Form's own `/Resources/Font` entries (ISO 32000-1 §8.8).
+    pub fonts: Vec<(Vec<u8>, Font)>,
+    /// The Form's own `/Resources/Pattern` entries (ISO 32000-1 §8.7.3).
+    pub patterns: Vec<(Vec<u8>, Pattern)>,
 }
 
 /// One resolved `/XObject` entry of subtype `/Image` that the engine can
@@ -68,6 +74,8 @@ pub struct ImageX {
     pub decode: Vec<f64>,
     /// True when the stream is Flate-compressed (false = raw samples).
     pub flate: bool,
+    /// Optional TIFF/PNG predictor parameters from `/DecodeParms`.
+    pub predictor: FilterParms,
     /// Byte offset + length of the (compressed) stream in the source file.
     pub offset: u64,
     pub len: u64,
@@ -75,14 +83,13 @@ pub struct ImageX {
 
 /// Resolve a `/Resources/XObject` dictionary's `/Image` entries that the
 /// engine can stream-paint: DeviceRGB/DeviceGray, 8 bpc, raw or single-stage
-/// Flate, no `/SMask`/`/Mask`/`/Group`, identity `/Matrix`, normal (file
-/// resident) objects. Everything else is skipped so `Do` falls back to MuPDF.
+/// Flate (with optional TIFF/PNG predictors), no `/SMask`/`/Mask`/`/Group`/`/OC`.
+/// Everything else is skipped so `Do` falls back to MuPDF.
 pub fn images_from_res(store: &Store, res: &Val) -> Result<Vec<ImageX>> {
-    let Some(dict) = res
-        .as_dict()
-        .and_then(|d| d.get(b"XObject"))
-        .and_then(|s| s.as_dict())
-    else {
+    let Some(sub) = crate::pages::res_subdict(store, res, b"XObject")? else {
+        return Ok(Vec::new());
+    };
+    let Some(dict) = sub.as_dict() else {
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
@@ -101,10 +108,11 @@ pub fn images_from_res(store: &Store, res: &Val) -> Result<Vec<ImageX>> {
             Some(Val::Name(n)) if n.as_ref() == b"Image" => {}
             _ => continue,
         }
-        // Masks/groups/rotations are not this path.
+        // Masks/groups/rotations/optional-content are not this path.
         if sdict.get(b"SMask").is_some()
             || sdict.get(b"Mask").is_some()
             || sdict.get(b"Group").is_some()
+            || sdict.get(b"OC").is_some()
         {
             continue;
         }
@@ -127,16 +135,20 @@ pub fn images_from_res(store: &Store, res: &Val) -> Result<Vec<ImageX>> {
         if sdict.get_int(b"BitsPerComponent") != Some(8) {
             continue;
         }
-        // Filter: absent (raw samples) or a single FlateDecode; predictors
-        // and multi-stage chains stay with MuPDF.
+        // Filter: absent (raw samples) or a single FlateDecode (optional PNG/TIFF
+        // predictor); multi-stage chains and other codecs stay with MuPDF.
         let (filters, parms) = decompress::filter_chain(sdict);
-        let flate = match filters.len() {
-            0 => false,
+        let (flate, predictor) = match filters.len() {
+            0 => (false, FilterParms::default()),
             1 => {
-                if filters[0] != *b"FlateDecode" || parms[0].predictor > 1 {
+                if filters[0] != *b"FlateDecode" && filters[0] != *b"Fl" {
                     continue;
                 }
-                true
+                let p = parms[0];
+                if p.predictor > 1 && p.predictor != 2 && !(10..=15).contains(&p.predictor) {
+                    continue;
+                }
+                (true, p)
             }
             _ => continue,
         };
@@ -168,6 +180,7 @@ pub fn images_from_res(store: &Store, res: &Val) -> Result<Vec<ImageX>> {
                 .unwrap_or(false),
             decode,
             flate,
+            predictor,
             offset: start as u64,
             len,
         });
@@ -213,9 +226,11 @@ struct FormResources {
     gstates: Vec<ExtGState>,
     shadings: Vec<Shading>,
     images: Vec<ImageX>,
+    fonts: Vec<(Vec<u8>, Font)>,
+    patterns: Vec<(Vec<u8>, Pattern)>,
 }
 
-/// Resolve a `/Resources` dictionary into the four resource kinds a Form's
+/// Resolve a `/Resources` dictionary into the resource kinds a Form's
 /// content can consume. `visited` carries the object numbers along the
 /// resolution path (cycle guard for the XObject chain); `depth` caps the
 /// recursion.
@@ -226,10 +241,12 @@ fn form_resources(
     depth: usize,
 ) -> Result<FormResources> {
     Ok(FormResources {
-        xobjects: xobjects_from_res(store, res, visited, depth)?,
+        xobjects: xobjects_from_res_inner(store, res, visited, depth)?,
         gstates: crate::gstate::gstates_from_res(store, res, depth)?,
         shadings: crate::shade::shadings_from_res(store, res)?,
         images: images_from_res(store, res)?,
+        fonts: crate::font::fonts_from_res(store, res)?,
+        patterns: crate::pattern::patterns_from_res(store, res)?,
     })
 }
 
@@ -244,43 +261,59 @@ fn res_of<'a>(sdict: &Dict<'a>, store: &Store<'a>) -> Result<Option<Val<'a>>> {
     }
 }
 
-/// `/Group /I true` — isolated transparency group. MuPDF's rule: `/I`
-/// absent (or a plain `/Group`) means NOT isolated; only an explicit
-/// `/I true` isolates. Indirect `/Group` dicts are resolved.
-fn group_isolated(store: &Store, sdict: &Dict) -> Result<bool> {
+/// `/Group /I true` — isolated transparency group. Also detects `/K true`
+/// (knockout) or unsupported non-isolated transparency groups so callers can
+/// fall back to MuPDF when needed.
+fn group_isolated(store: &Store, sdict: &Dict) -> Result<(bool, bool)> {
     let Some(g) = sdict.get(b"Group") else {
-        return Ok(false);
+        return Ok((false, false));
     };
     let g = match g.as_ref() {
         Some((num, _)) => store.get(num)?,
         None => Some(g.clone()),
     };
-    Ok(g.and_then(|v| {
-        v.as_dict()
-            .and_then(|d| d.get(b"I"))
-            .and_then(|v| v.as_bool())
-    }) == Some(true))
+    let Some(gd) = g.as_ref().and_then(|v| v.as_dict()) else {
+        return Ok((false, false));
+    };
+    let isolated = gd.get(b"I").and_then(|v| v.as_bool()) == Some(true);
+    let knockout = gd.get(b"K").and_then(|v| v.as_bool()) == Some(true);
+    let unsupported_cs = gd.contains_key(b"CS")
+        && !matches!(
+            gd.get(b"CS"),
+            Some(Val::Name(n)) if n.as_ref() == b"DeviceRGB" || n.as_ref() == b"DeviceGray"
+        );
+    Ok((isolated, knockout || unsupported_cs))
+}
+
+/// Public entry for `Doc::page_bundle`.
+pub fn xobjects_from_res(store: &Store, res: &Val) -> Result<Vec<XObject>> {
+    xobjects_from_res_inner(store, res, &mut HashSet::new(), 0)
 }
 
 /// Resolve a `/Resources/XObject` dictionary into renderable Form XObjects,
 /// each carrying its OWN recursively resolved resources. `visited` guards
 /// cycles (a Form referencing an ancestor leaves that entry unresolved, so
 /// `Do` on it errors and the caller falls back); `depth` caps the recursion.
-fn xobjects_from_res(
+fn xobjects_from_res_inner(
     store: &Store,
     res: &Val,
     visited: &mut HashSet<u32>,
     depth: usize,
 ) -> Result<Vec<XObject>> {
-    let Some(dict) = res
-        .as_dict()
-        .and_then(|d| d.get(b"XObject"))
-        .and_then(|s| s.as_dict())
-    else {
+    let Some(sub) = crate::pages::res_subdict(store, res, b"XObject")? else {
+        return Ok(Vec::new());
+    };
+    let Some(dict) = sub.as_dict() else {
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
     for (name, val) in dict.iter() {
+        // Cycle guard: skip ancestor references so `Do` falls back to MuPDF.
+        if let Some((num, _)) = val.as_ref() {
+            if visited.contains(&num) {
+                continue;
+            }
+        }
         // Resolve an indirect reference to the stream object.
         let obj = match val.as_ref() {
             Some((num, _)) => store.get(num)?,
@@ -299,7 +332,14 @@ fn xobjects_from_res(
             Some(Val::Name(n)) if n.as_ref() == b"Form" => {}
             _ => continue,
         }
-        let isolated = group_isolated(store, sdict)?;
+        // Optional content (/OC): skip so `Do` falls back to MuPDF (`capa_xobject`).
+        if sdict.get(b"OC").is_some() {
+            continue;
+        }
+        let (isolated, group_unsupported) = group_isolated(store, sdict)?;
+        if group_unsupported {
+            continue;
+        }
         let bbox = {
             let b = num_array(sdict, b"BBox", 4)?
                 .ok_or_else(|| Error("/BBox missing on Form XObject".to_string()))?;
@@ -339,6 +379,8 @@ fn xobjects_from_res(
             gstates: fr.gstates,
             shadings: fr.shadings,
             images: fr.images,
+            fonts: fr.fonts,
+            patterns: fr.patterns,
         });
     }
     Ok(out)
@@ -351,7 +393,7 @@ pub fn page_xobjects(store: &Store, page_obj: u32) -> Result<Vec<XObject>> {
     let Some(res) = inherit_res(store, page_obj)? else {
         return Ok(Vec::new());
     };
-    xobjects_from_res(store, &res, &mut HashSet::new(), 0)
+    xobjects_from_res_inner(store, &res, &mut HashSet::new(), 0)
 }
 
 /// Resolve a single object as a Form XObject (decoded content plus `/Matrix`,
@@ -380,6 +422,10 @@ pub(crate) fn resolve_form_at(store: &Store, obj: u32, depth: usize) -> Result<O
         Some(Val::Name(n)) if n.as_ref() == b"Form" => {}
         _ => return Ok(None),
     }
+    let (isolated, group_unsupported) = group_isolated(store, sdict)?;
+    if group_unsupported {
+        return Ok(None);
+    }
     let bbox = {
         let b = num_array(sdict, b"BBox", 4)?
             .ok_or_else(|| Error("/BBox missing on Form XObject".to_string()))?;
@@ -404,10 +450,12 @@ pub(crate) fn resolve_form_at(store: &Store, obj: u32, depth: usize) -> Result<O
         content,
         bbox,
         matrix,
-        isolated: group_isolated(store, sdict)?,
+        isolated,
         xobjects: fr.xobjects,
         gstates: fr.gstates,
         shadings: fr.shadings,
         images: fr.images,
+        fonts: fr.fonts,
+        patterns: fr.patterns,
     }))
 }

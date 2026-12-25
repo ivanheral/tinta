@@ -1,10 +1,10 @@
 //! Stream filter pipeline (ISO 32000-1 §7.4).
 //!
 //! Decoders for the filters PDF streams use, applied in chain order with
-//! their `/DecodeParms`. Filters that are hard or not yet implemented (LZW,
-//! DCT/JPEG, CCITT, JBIG2, JPX, PNG/TIFF predictors) return an
-//! unsupported-filter error so callers delegate to MuPDF honestly instead of
-//! decoding wrong. Every expansion is budget-checked (no zip-bomb OOM).
+//! their `/DecodeParms` (including TIFF Predictor 2 and PNG Predictors 10..15).
+//! Filters that are hard or not yet implemented (LZW, DCT/JPEG, CCITT, JBIG2,
+//! JPX) return an unsupported-filter error so callers delegate to MuPDF
+//! honestly instead of decoding wrong. Every expansion is budget-checked.
 
 use crate::error::{Error, Result};
 use crate::lex::{Dict, Val};
@@ -71,12 +71,13 @@ pub fn filter_chain(dict: &Dict) -> (Vec<Vec<u8>>, Vec<FilterParms>) {
         Some(Val::Name(n)) => vec![n.to_vec()],
         Some(Val::Array(a)) => a
             .iter()
-            .filter_map(|v| match v {
-                Val::Name(n) => Some(n.to_vec()),
-                _ => None,
+            .map(|v| match v {
+                Val::Name(n) => n.to_vec(),
+                _ => b"<invalid-filter>".to_vec(),
             })
             .collect(),
-        _ => Vec::new(),
+        Some(_) => vec![b"<invalid-filter>".to_vec()],
+        None => Vec::new(),
     };
     let mut parms: Vec<FilterParms> = match dict.get(b"DecodeParms") {
         Some(Val::Array(a)) => a
@@ -104,8 +105,15 @@ pub fn apply_chain(
     parms: &[FilterParms],
     budget: usize,
 ) -> Result<Vec<u8>> {
-    let mut cur: Vec<u8> = data.to_vec();
-    for (i, name) in filters.iter().enumerate() {
+    if filters.is_empty() {
+        if data.len() > budget {
+            return Err(Error("stream exceeds budget".into()));
+        }
+        return Ok(data.to_vec());
+    }
+    let first_parm = parms.first().copied().unwrap_or_default();
+    let mut cur = decode_one(data, &filters[0], first_parm, budget)?;
+    for (i, name) in filters.iter().enumerate().skip(1) {
         let parm = parms.get(i).copied().unwrap_or_default();
         cur = decode_one(&cur, name, parm, budget)?;
     }
@@ -121,26 +129,146 @@ fn unsupported(name: &[u8]) -> Error {
 
 fn decode_one(data: &[u8], name: &[u8], parm: FilterParms, budget: usize) -> Result<Vec<u8>> {
     match name {
-        b"ASCIIHexDecode" => ascii_hex(data, budget),
-        b"ASCII85Decode" => ascii85(data, budget),
-        b"RunLengthDecode" => run_length(data, budget),
-        b"FlateDecode" => {
+        b"ASCIIHexDecode" | b"AHx" => ascii_hex(data, budget),
+        b"ASCII85Decode" | b"A85" => ascii85(data, budget),
+        b"RunLengthDecode" | b"RL" => run_length(data, budget),
+        b"FlateDecode" | b"Fl" => {
+            let raw = flate_limited(data, budget)?;
             if parm.predictor > 1 {
-                // PNG/TIFF predictors need image geometry; deferred with
-                // native image decoding. Refuse rather than decode wrong.
-                return Err(unsupported(name));
+                unpredict(&raw, parm, budget)
+            } else {
+                Ok(raw)
             }
-            flate_limited(data, budget)
         }
         // Hard/complex filters: honest MuPDF fallback for now (Stage B).
-        b"LZWDecode" | b"DCTDecode" | b"CCITTFaxDecode" | b"JBIG2Decode" | b"JPXDecode" => {
-            Err(unsupported(name))
-        }
+        b"LZWDecode" | b"LZW" | b"DCTDecode" | b"DCT" | b"CCITTFaxDecode" | b"CCF"
+        | b"JBIG2Decode" | b"JPXDecode" => Err(unsupported(name)),
         other => Err(Error(format!(
             "unknown filter {}",
             String::from_utf8_lossy(other)
         ))),
     }
+}
+
+/// Undo TIFF Predictor 2 or PNG Predictors 10..=15 (ISO 32000-1 §7.4.4.4).
+pub fn unpredict(raw: &[u8], parm: FilterParms, budget: usize) -> Result<Vec<u8>> {
+    let pred = parm.predictor;
+    if pred <= 1 {
+        return Ok(raw.to_vec());
+    }
+    let cols = if parm.columns > 0 {
+        parm.columns as usize
+    } else {
+        1
+    };
+    let colors = if parm.colors > 0 {
+        parm.colors as usize
+    } else {
+        1
+    };
+    let bpc = if parm.bits_per_component > 0 {
+        parm.bits_per_component as usize
+    } else {
+        8
+    };
+    if !(1..=16).contains(&bpc) || colors > 16 || cols > 100_000_000 {
+        return Err(Error("unsupported predictor geometry".into()));
+    }
+    let bpp = (colors.saturating_mul(bpc)).div_ceil(8).max(1);
+    let row_bits = cols.saturating_mul(colors).saturating_mul(bpc);
+    let row_bytes = row_bits.div_ceil(8);
+    if row_bytes == 0 {
+        return Err(Error("empty predictor row".into()));
+    }
+    if pred == 2 {
+        // TIFF Predictor 2: horizontal differencing.
+        if bpc != 8 {
+            return Err(Error("TIFF predictor bpc != 8 unsupported".into()));
+        }
+        let mut out = raw.to_vec();
+        for row in out.chunks_exact_mut(row_bytes) {
+            for i in bpp..row_bytes {
+                row[i] = row[i].wrapping_add(row[i - bpp]);
+            }
+        }
+        return Ok(out);
+    }
+    if !(10..=15).contains(&pred) {
+        return Err(Error(format!("unsupported predictor {pred}")));
+    }
+    let stride = row_bytes + 1;
+    if !raw.len().is_multiple_of(stride) {
+        return Err(Error("PNG predictor stream length mismatch".into()));
+    }
+    let rows = raw.len() / stride;
+    let out_len = rows.saturating_mul(row_bytes);
+    if out_len > budget {
+        return Err(Error("predictor output exceeds budget".into()));
+    }
+    let mut out = vec![0u8; out_len];
+    let mut prev = vec![0u8; row_bytes];
+    for r in 0..rows {
+        let src = &raw[r * stride..(r + 1) * stride];
+        let ftype = src[0];
+        let srow = &src[1..];
+        let drow = &mut out[r * row_bytes..(r + 1) * row_bytes];
+        unfilter_png_row(ftype, srow, &prev, drow, bpp)?;
+        prev.copy_from_slice(drow);
+    }
+    Ok(out)
+}
+
+/// Apply one PNG scanline unfilter pass (`ftype` 0..=4) from `srow` using `prev`.
+pub fn unfilter_png_row(
+    ftype: u8,
+    srow: &[u8],
+    prev: &[u8],
+    drow: &mut [u8],
+    bpp: usize,
+) -> Result<()> {
+    let n = drow.len();
+    match ftype {
+        0 => drow.copy_from_slice(srow),
+        1 => {
+            for i in 0..n {
+                let left = if i >= bpp { drow[i - bpp] } else { 0 };
+                drow[i] = srow[i].wrapping_add(left);
+            }
+        }
+        2 => {
+            for i in 0..n {
+                drow[i] = srow[i].wrapping_add(prev[i]);
+            }
+        }
+        3 => {
+            for i in 0..n {
+                let left = if i >= bpp { drow[i - bpp] as u16 } else { 0 };
+                let up = prev[i] as u16;
+                drow[i] = srow[i].wrapping_add(((left + up) >> 1) as u8);
+            }
+        }
+        4 => {
+            for i in 0..n {
+                let a = if i >= bpp { drow[i - bpp] as i32 } else { 0 };
+                let b = prev[i] as i32;
+                let c = if i >= bpp { prev[i - bpp] as i32 } else { 0 };
+                let p = a + b - c;
+                let pa = (p - a).abs();
+                let pb = (p - b).abs();
+                let pc = (p - c).abs();
+                let pr = if pa <= pb && pa <= pc {
+                    a
+                } else if pb <= pc {
+                    b
+                } else {
+                    c
+                };
+                drow[i] = srow[i].wrapping_add(pr as u8);
+            }
+        }
+        _ => return Err(Error(format!("invalid PNG predictor byte {ftype}"))),
+    }
+    Ok(())
 }
 
 /// ASCIIHexDecode (§7.4.2.2): hex digits, `>` ends, whitespace skipped, an
@@ -394,11 +522,39 @@ mod tests {
             let r = decode_one(b"x", name.as_bytes(), FilterParms::default(), 1024);
             assert!(r.is_err(), "{name} should be unsupported");
         }
-        // Flate with a predictor is refused (deferred with images).
+        // Flate with an invalid predictor (e.g. 99) or bad payload fails cleanly.
         let parm = FilterParms {
-            predictor: 2,
+            predictor: 99,
             ..Default::default()
         };
-        assert!(decode_one(b"x", b"FlateDecode", parm, 1024).is_err());
+        assert!(decode_one(&zlib_compress(b"abc"), b"FlateDecode", parm, 1024).is_err());
+    }
+
+    #[test]
+    fn png_and_tiff_predictors_roundtrip() {
+        // PNG Up predictor (filter byte 2): row 0 = [10, 20], row 1 delta = [5, 5] -> [15, 25].
+        let enc = zlib_compress(&[2, 10, 20, 2, 5, 5]);
+        let parm = FilterParms {
+            predictor: 12,
+            columns: 2,
+            colors: 1,
+            bits_per_component: 8,
+        };
+        assert_eq!(
+            decode_one(&enc, b"FlateDecode", parm, 1024).unwrap(),
+            vec![10, 20, 15, 25]
+        );
+        // TIFF Predictor 2: [10, 5, 2] -> [10, 15, 17].
+        let tiff = zlib_compress(&[10, 5, 2]);
+        let parm2 = FilterParms {
+            predictor: 2,
+            columns: 3,
+            colors: 1,
+            bits_per_component: 8,
+        };
+        assert_eq!(
+            decode_one(&tiff, b"FlateDecode", parm2, 1024).unwrap(),
+            vec![10, 15, 17]
+        );
     }
 }

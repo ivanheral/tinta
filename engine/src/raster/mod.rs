@@ -11,6 +11,8 @@
 pub mod func;
 pub mod interp;
 
+use std::sync::OnceLock;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FillRule {
     Nonzero,
@@ -87,6 +89,35 @@ impl Raster {
 /// roadmap item that would close the gap without the speed cost.
 const SAMPLES: usize = 1;
 
+/// Active edge for incremental scanline sweep (`x` updated by `dx_dy` per row).
+#[derive(Clone, Copy)]
+struct ActiveEdge {
+    ymax: f64,
+    x: f64,
+    dx_dy: f64,
+    dir: i32,
+}
+
+/// Reusable scratch buffers for bounded rasterization (avoids per-paint heap allocations).
+#[derive(Default)]
+pub struct RasterScratch {
+    edges: Vec<Edge>,
+    local: Vec<Edge>,
+    active: Vec<ActiveEdge>,
+    crossings: Vec<(f64, i32)>,
+    rowcov: Vec<f32>,
+    pub cov: Vec<u8>,
+}
+
+fn par_threads() -> usize {
+    static PAR: OnceLock<usize> = OnceLock::new();
+    *PAR.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    })
+}
+
 /// Minimum rows per thread; below that the work stays on one thread (the
 /// spawn cost dominates small sweeps — cebolla's late clips and guiones'
 /// thin bands never pay for it).
@@ -109,9 +140,7 @@ pub(crate) fn row_bands<T: Send>(
     if rows == 0 || w == 0 {
         return;
     }
-    let par = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
+    let par = par_threads();
     let threads = par.min(rows / PAR_ROWS_PER_THREAD);
     if threads < 2 {
         f(y0, &mut data[y0 * w..y1 * w]);
@@ -146,9 +175,7 @@ pub(crate) fn row_bands2<T: Send>(
     if rows == 0 || w1 == 0 || w2 == 0 {
         return;
     }
-    let par = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
+    let par = par_threads();
     let threads = par.min(rows / PAR_ROWS_PER_THREAD);
     if threads < 2 {
         f(
@@ -166,90 +193,225 @@ pub(crate) fn row_bands2<T: Send>(
         .for_each(|(i, (p1, p2))| f(y0 + i * band, p1, p2));
 }
 
-/// Sweep scanlines `[ra, rb)` against `edges` (sorted by `ymin`) and
-/// quantize each row's coverage into `band` (`(rb - ra) * width` bytes).
-/// A row's result depends only on the edges straddling its sample line, so
-/// banding cannot change the output.
+/// Sweep scanlines `[ra, rb)` against `edges` (sorted by `ymin`) using an
+/// incremental Active Edge Table and emit ONLY maximal spans (`inside` transitions).
+/// `bx0..bx1` is the pixel column window `[bx0, bx1)` in `band` (`stride = bx1 - bx0`).
 #[allow(clippy::too_many_arguments)]
-fn sweep_band(
+fn sweep_band_window(
     edges: &[Edge],
     ra: u32,
     rb: u32,
-    width: u32,
+    bx0: usize,
+    bx1: usize,
     dx0: f64,
     dx1: f64,
     rule: FillRule,
     band: &mut [u8],
+    local: &mut Vec<Edge>,
+    active: &mut Vec<ActiveEdge>,
+    crossings: &mut Vec<(f64, i32)>,
+    rowcov: &mut Vec<f32>,
 ) {
-    // SAMPLES=1: row r's sample line is r + 0.5. An edge straddles a band
-    // row when [e.ymin, e.ymax) meets [ra + 0.5, rb - 0.5].
-    let y_lo = ra as f64 + 0.5;
-    let y_hi = (rb - 1) as f64 + 0.5;
-    let local: Vec<Edge> = edges
-        .iter()
-        .copied()
-        .filter(|e| e.ymin <= y_hi && e.ymax > y_lo)
-        .collect();
-    let mut active: Vec<Edge> = Vec::new();
+    let bw = bx1.saturating_sub(bx0);
+    if bw == 0 || ra >= rb {
+        return;
+    }
+    let y_lo = ra as f64 + 0.5 / SAMPLES as f64;
+    let y_hi = (rb - 1) as f64 + (SAMPLES as f64 - 0.5) / SAMPLES as f64;
+    local.clear();
+    local.extend(
+        edges
+            .iter()
+            .copied()
+            .filter(|e| e.ymin <= y_hi && e.ymax > y_lo),
+    );
+    active.clear();
     let mut idx = 0;
-    let mut crossings: Vec<(f64, i32)> = Vec::new();
-    let w = width as usize;
-    let mut rowcov = vec![0.0f32; w];
+    if rowcov.len() < bw {
+        rowcov.resize(bw, 0.0);
+    }
+    let rowcov = &mut rowcov[..bw];
+
     for row in ra..rb {
         rowcov.fill(0.0);
         for k in 0..SAMPLES {
             let yc = row as f64 + (k as f64 + 0.5) / SAMPLES as f64;
             while idx < local.len() && local[idx].ymin <= yc {
-                active.push(local[idx]);
+                let e = local[idx];
                 idx += 1;
+                if e.ymax > yc {
+                    let dy = e.ymax - e.ymin;
+                    let dx_dy = if dy > 0.0 { (e.x1 - e.x0) / dy } else { 0.0 };
+                    let x = e.x0 + (yc - e.ymin) * dx_dy;
+                    active.push(ActiveEdge {
+                        ymax: e.ymax,
+                        x,
+                        dx_dy,
+                        dir: e.dir,
+                    });
+                }
             }
             active.retain(|e| e.ymax > yc);
             if active.is_empty() {
                 continue;
             }
             crossings.clear();
-            for e in &active {
-                // Half-open [ymin, ymax): horizontal edges never straddle.
-                if yc >= e.ymin && yc < e.ymax {
-                    let t = (yc - e.ymin) / (e.ymax - e.ymin);
-                    crossings.push((e.x0 + t * (e.x1 - e.x0), e.dir));
+            for ae in active.iter_mut() {
+                crossings.push((ae.x, ae.dir));
+                ae.x += ae.dx_dy / SAMPLES as f64;
+            }
+            if crossings.len() <= 64 {
+                for i in 1..crossings.len() {
+                    let mut j = i;
+                    while j > 0 && crossings[j - 1].0 > crossings[j].0 {
+                        crossings.swap(j - 1, j);
+                        j -= 1;
+                    }
                 }
+            } else {
+                crossings.sort_unstable_by(|a, b| {
+                    a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
+                });
             }
-            if crossings.is_empty() {
-                continue;
-            }
-            crossings.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-            // Sweep spans; accumulate exact horizontal overlap per pixel.
             let mut winding: i32 = 0;
-            let mut span_start: Option<f64> = None;
-            let mut first = true;
-            for &(x, dir) in &crossings {
-                if first {
-                    first = false;
-                    span_start = Some(x);
-                    winding = dir;
-                    continue;
-                }
-                // Span [prev_x, x) with the winding accumulated so far.
-                let inside = match rule {
+            let mut was_inside = false;
+            let mut span_start = 0.0f64;
+            for &(x, dir) in crossings.iter() {
+                winding += dir;
+                let now_inside = match rule {
                     FillRule::Nonzero => winding != 0,
                     FillRule::EvenOdd => winding % 2 != 0,
                 };
-                if let Some(xs) = span_start.take() {
-                    if inside {
-                        accumulate_span(&mut rowcov, xs, x, dx0, dx1);
-                    }
+                if !was_inside && now_inside {
+                    span_start = x;
+                } else if was_inside && !now_inside {
+                    accumulate_span_offset(rowcov, bx0, span_start, x, dx0, dx1);
                 }
-                winding += dir;
-                span_start = Some(x);
+                was_inside = now_inside;
             }
         }
-        // Quantize the row mean (samples already carry the 1/SAMPLES weight).
-        let base = (row - ra) as usize * w;
-        for x in 0..w {
+        let base = (row - ra) as usize * bw;
+        for x in 0..bw {
             band[base + x] = (rowcov[x] * 255.0 / SAMPLES as f32).round().min(255.0) as u8;
         }
     }
+}
+
+/// Bounded bbox rasterization into `scratch.cov` (dimensions `(rx1 - rx0) x (ry1 - ry0)`).
+/// Returns `Some((rx0, ry0, rx1, ry1))` when non-empty, or `None` when clipped/empty.
+pub fn render_region_bbox(
+    sp: &[SubPath],
+    width: u32,
+    height: u32,
+    rule: FillRule,
+    bounds: Option<(f64, f64, f64, f64)>,
+    scratch: &mut RasterScratch,
+) -> Option<(usize, usize, usize, usize)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let (dx0, dy0, dx1, dy1) = bounds.unwrap_or((0.0, 0.0, width as f64, height as f64));
+    let dx0 = dx0.max(0.0);
+    let dy0 = dy0.max(0.0);
+    let dx1 = dx1.min(width as f64);
+    let dy1 = dy1.min(height as f64);
+    if dx1 <= dx0 || dy1 <= dy0 {
+        return None;
+    }
+    let rx0 = (dx0.floor() as i64).max(0) as usize;
+    let ry0 = (dy0.floor() as i64).max(0) as usize;
+    let rx1 = (dx1.ceil() as i64).min(width as i64) as usize;
+    let ry1 = (dy1.ceil() as i64).min(height as i64) as usize;
+    let bw = rx1.saturating_sub(rx0);
+    let bh = ry1.saturating_sub(ry0);
+    if bw == 0 || bh == 0 {
+        return None;
+    }
+
+    scratch.edges.clear();
+    for sub in sp {
+        let n = sub.pts.len();
+        if n < 2 {
+            continue;
+        }
+        for i in 0..n - 1 {
+            push_edge(&mut scratch.edges, sub.pts[i], sub.pts[i + 1]);
+        }
+    }
+    scratch.edges.retain(|e| e.ymax > dy0 && e.ymin < dy1);
+    if scratch.edges.is_empty() {
+        return None;
+    }
+    if scratch.edges.len() >= 4096 {
+        use rayon::prelude::*;
+        scratch.edges.par_sort_unstable_by(|a, b| {
+            a.ymin
+                .partial_cmp(&b.ymin)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    } else {
+        scratch.edges.sort_unstable_by(|a, b| {
+            a.ymin
+                .partial_cmp(&b.ymin)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+
+    let total = bw * bh;
+    scratch.cov.resize(total, 0);
+    scratch.cov.fill(0);
+
+    let edges = &scratch.edges;
+    let par = par_threads();
+    let threads = par.min(bh / PAR_ROWS_PER_THREAD);
+    if threads < 2 {
+        sweep_band_window(
+            edges,
+            ry0 as u32,
+            ry1 as u32,
+            rx0,
+            rx1,
+            dx0,
+            dx1,
+            rule,
+            &mut scratch.cov,
+            &mut scratch.local,
+            &mut scratch.active,
+            &mut scratch.crossings,
+            &mut scratch.rowcov,
+        );
+    } else {
+        use rayon::prelude::*;
+        let band_rows = bh.div_ceil(threads);
+        scratch
+            .cov
+            .par_chunks_mut(band_rows * bw)
+            .enumerate()
+            .for_each(|(i, part)| {
+                let ra = ry0 + i * band_rows;
+                let rb = ra + part.len() / bw;
+                let mut local = Vec::new();
+                let mut active = Vec::new();
+                let mut crossings = Vec::new();
+                let mut rowcov = Vec::new();
+                sweep_band_window(
+                    edges,
+                    ra as u32,
+                    rb as u32,
+                    rx0,
+                    rx1,
+                    dx0,
+                    dx1,
+                    rule,
+                    part,
+                    &mut local,
+                    &mut active,
+                    &mut crossings,
+                    &mut rowcov,
+                );
+            });
+    }
+    Some((rx0, ry0, rx1, ry1))
 }
 
 /// Rasterize subpaths into a coverage buffer (full page).
@@ -257,9 +419,7 @@ pub fn render(sp: &[SubPath], width: u32, height: u32, rule: FillRule) -> Raster
     render_region(sp, width, height, rule, None)
 }
 
-/// Bounded render: pixels outside `bounds` (device space) stay 0. Painting
-/// outside the active clip is invisible, so cebolla-style content (full-page
-/// fills under tiny shrinking clips) costs O(bbox) instead of O(page).
+/// Bounded render: pixels outside `bounds` (device space) stay 0.
 pub fn render_region(
     sp: &[SubPath],
     width: u32,
@@ -268,63 +428,19 @@ pub fn render_region(
     bounds: Option<(f64, f64, f64, f64)>,
 ) -> Raster {
     let mut out = Raster::new(width, height);
-    if width == 0 || height == 0 {
+    let mut scratch = RasterScratch::default();
+    let Some((rx0, ry0, rx1, ry1)) =
+        render_region_bbox(sp, width, height, rule, bounds, &mut scratch)
+    else {
         return out;
-    }
-    let (dx0, dy0, dx1, dy1) = bounds.unwrap_or((0.0, 0.0, width as f64, height as f64));
-    let dx0 = dx0.max(0.0);
-    let dy0 = dy0.max(0.0);
-    let dx1 = dx1.min(width as f64);
-    let dy1 = dy1.min(height as f64);
-    if dx1 <= dx0 || dy1 <= dy0 {
-        return out;
-    }
-    let row0 = (dy0.floor() as i64).max(0) as u32;
-    let row1 = (dy1.ceil() as i64).min(height as i64) as u32;
-
-    // Collect edges, dropping anything outside the bounded rows.
-    let mut edges: Vec<Edge> = Vec::new();
-    for sub in sp {
-        let n = sub.pts.len();
-        if n < 2 {
-            continue;
-        }
-        for i in 0..n.saturating_sub(1) {
-            push_edge(&mut edges, sub.pts[i], sub.pts[i + 1]);
-        }
-    }
-    edges.retain(|e| e.ymax > dy0 && e.ymin < dy1);
-    if edges.is_empty() {
-        return out;
-    }
-    edges.sort_by(|a, b| {
-        a.ymin
-            .partial_cmp(&b.ymin)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    // Sweep scanlines in row bands: disjoint rows, so the bands run on
-    // separate threads without changing a single output byte.
+    };
+    let bw = rx1 - rx0;
     let w = width as usize;
-    row_bands(
-        &mut out.cov,
-        row0 as usize,
-        row1 as usize,
-        w,
-        &(|row0, band| {
-            let row1 = row0 + band.len() / w;
-            sweep_band(
-                &edges,
-                row0 as u32,
-                row1 as u32,
-                width,
-                dx0,
-                dx1,
-                rule,
-                band,
-            );
-        }),
-    );
+    for y in ry0..ry1 {
+        let src = (y - ry0) * bw;
+        let dst = y * w + rx0;
+        out.cov[dst..dst + bw].copy_from_slice(&scratch.cov[src..src + bw]);
+    }
     out
 }
 
@@ -346,23 +462,20 @@ fn push_edge(edges: &mut Vec<Edge>, a: Point, b: Point) {
     });
 }
 
-/// Exact horizontal coverage of span [xs, xe) into the row buffer, clamped
-/// to the device x bounds [xlo, xhi): spans within one sub-scanline are
-/// disjoint, so plain accumulation is exact; the 1/SAMPLES mean is applied
-/// at quantization.
-fn accumulate_span(rowcov: &mut [f32], xs: f64, xe: f64, xlo: f64, xhi: f64) {
+/// Exact horizontal coverage of span `[xs, xe)` into `rowcov[..]` whose
+/// column 0 corresponds to device pixel `bx0`.
+fn accumulate_span_offset(rowcov: &mut [f32], bx0: usize, xs: f64, xe: f64, xlo: f64, xhi: f64) {
     let x_start = xs.max(xlo);
     let x_end = xe.min(xhi);
     if x_end <= x_start {
         return;
     }
-    let px0 = (x_start.floor() as i64).max(0) as usize;
-    let px1 = (x_end.ceil() as i64).min(rowcov.len() as i64) as usize;
-    for (i, slot) in rowcov[px0..px1].iter_mut().enumerate() {
-        let px = px0 + i;
+    let px0 = (x_start.floor() as i64).max(bx0 as i64) as usize;
+    let px1 = (x_end.ceil() as i64).min((bx0 + rowcov.len()) as i64) as usize;
+    for px in px0..px1 {
         let overlap = (xe.min(px as f64 + 1.0)) - (xs.max(px as f64));
         if overlap > 0.0 {
-            *slot += overlap as f32;
+            rowcov[px - bx0] += overlap as f32;
         }
     }
 }
@@ -473,5 +586,31 @@ mod tests {
             FillRule::Nonzero,
         );
         assert!(r.coverage().iter().all(|&c| c == 0));
+    }
+
+    #[test]
+    fn bbox_scratch_matches_full_render() {
+        let tri = SubPath::new(vec![pt(2.0, 2.0), pt(8.5, 3.0), pt(4.0, 9.0), pt(2.0, 2.0)]);
+        let full = render(std::slice::from_ref(&tri), 12, 12, FillRule::Nonzero);
+        let mut scratch = RasterScratch::default();
+        let (rx0, ry0, rx1, ry1) = render_region_bbox(
+            &[tri],
+            12,
+            12,
+            FillRule::Nonzero,
+            Some((1.0, 1.0, 10.0, 10.0)),
+            &mut scratch,
+        )
+        .unwrap();
+        let bw = rx1 - rx0;
+        for y in ry0..ry1 {
+            for x in rx0..rx1 {
+                assert_eq!(
+                    scratch.cov[(y - ry0) * bw + (x - rx0)],
+                    full.coverage_at(x as u32, y as u32),
+                    "({x},{y})"
+                );
+            }
+        }
     }
 }

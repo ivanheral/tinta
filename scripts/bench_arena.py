@@ -38,8 +38,9 @@ import time
 
 # Mismo orden y páginas que medir/arena.py de pdf-arena.
 PDFS = ["fractal", "gigapixel", "abismo", "malla", "infinito", "babel",
-        "oraculo", "firmamento", "enigma", "guiones", "ovillo", "cebolla"]
-BARATOS = ["fractal", "babel", "oraculo", "firmamento", "guiones", "ovillo"]
+        "oraculo", "firmamento", "enigma", "guiones", "ovillo", "cebolla",
+        "pergamino", "helipuerto"]
+BARATOS = ["fractal", "babel", "oraculo", "firmamento", "guiones", "ovillo", "helipuerto"]
 REFERENCIA = ["mupdf", "ghostscript", "pdfium", "poppler", "pdfjs", "sumatrapdf"]
 # Páginas fijas de las sesiones extra (idénticas a arena.py).
 PAGINA_ALEATORIA = random.Random("pdf-arena").randrange(2, 1_000_000)
@@ -53,7 +54,8 @@ METAS = {
     ("babel", "zoom"): (0.01, 20), ("oraculo", "portada"): (0.04, 30),
     ("firmamento", "portada"): (0.20, None), ("enigma", "portada"): (5.0, None),
     ("guiones", "portada"): (0.005, None), ("ovillo", "portada"): (0.20, None),
-    ("cebolla", "portada"): (1.5, 100),
+    ("cebolla", "portada"): (1.5, 100), ("pergamino", "portada"): (0.50, None),
+    ("helipuerto", "portada"): (0.10, None),
 }
 ESTADO_RANGO = {"ok": 0, "error": 1, "limite": 2}
 DOCS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "BENCH.md")
@@ -244,9 +246,13 @@ def puerta(anterior, nuevos):
             continue
         if ESTADO_RANGO.get(r["estado"], 9) > ESTADO_RANGO.get(old["estado"], 9):
             fallos.append(f"{k}: estado {old['estado']} -> {r['estado']}")
-        elif (r["estado"] == "ok" == old["estado"] and old["real"] > 0
-              and r["real"] > old["real"] * 1.15 + 0.5):
-            fallos.append(f"{k}: {old['real']}s -> {r['real']}s (+{100*(r['real']/old['real']-1):.0f}%)")
+        elif r["estado"] == "ok" == old["estado"]:
+            t_new = tiempo_paso(r) or r["real"]
+            t_old = old.get("step_s") or old["real"]
+            if t_old > 0 and t_new > t_old * 1.15 + 0.02:
+                fallos.append(
+                    f"{k}: {t_old:.3f}s -> {t_new:.3f}s (+{100*(t_new/t_old-1):.0f}%)"
+                )
     return fallos
 
 
@@ -381,7 +387,7 @@ def main():
             json.dump({"timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                        "git": git, "lado": args.lado, "limite": args.limite,
                        "semilla": args.semilla,
-                       "resultados": {k: {x: r[x] for x in ("estado", "real", "rss", "cpu")}
+                       "resultados": {k: {x: r[x] for x in ("estado", "real", "rss", "cpu")} | {"step_s": tiempo_paso(r)}
                                       for k, r in nuevos.items()}},
                       f, ensure_ascii=False, indent=1)
 

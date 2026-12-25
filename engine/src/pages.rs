@@ -12,6 +12,30 @@ use crate::error::{Error, Result};
 use crate::lex::Val;
 use crate::store::Store;
 
+/// Dereference `val` if it is an indirect reference `N 0 R`.
+pub(crate) fn resolve_val<'a>(store: &Store<'a>, val: Option<&Val<'a>>) -> Result<Option<Val<'a>>> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    match v.as_ref() {
+        Some((num, _)) => store.get(num),
+        None => Ok(Some(v.clone())),
+    }
+}
+
+/// Resolve a sub-dictionary inside `/Resources` (e.g. `/Font`, `/XObject`,
+/// `/ExtGState`, `/Shading`), dereferencing when stored as an indirect ref.
+pub(crate) fn res_subdict<'a>(
+    store: &Store<'a>,
+    res: &Val<'a>,
+    key: &[u8],
+) -> Result<Option<Val<'a>>> {
+    let Some(d) = res.as_dict() else {
+        return Ok(None);
+    };
+    resolve_val(store, d.get(key))
+}
+
 /// Page geometry in points, with `/Rotate` applied.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PageMetrics {
@@ -61,8 +85,8 @@ pub fn page_count(store: &Store) -> Result<u64> {
     Ok(c as u64)
 }
 
-/// Locate the object number of page `idx` (0-based). Iterative descent.
-pub fn page_obj(store: &Store, idx: u64) -> Result<u32> {
+/// Locate the object number of page `idx` (0-based) and return `(page_obj, tree_depth)`.
+pub fn page_obj_and_depth(store: &Store, idx: u64) -> Result<(u32, u64)> {
     let root = root_pages(store)?;
     let count = page_count(store)?;
     if idx >= count {
@@ -72,7 +96,7 @@ pub fn page_obj(store: &Store, idx: u64) -> Result<u32> {
     let mut skip = idx;
     // Step cap: a malformed/cyclic tree must not loop forever.
     let max_steps = (count.saturating_mul(2) + 4096).min(64_000_000);
-    for _ in 0..max_steps {
+    for depth in 0..max_steps {
         let v = store
             .get(node)?
             .ok_or_else(|| Error("pages node missing".into()))?;
@@ -110,7 +134,121 @@ pub fn page_obj(store: &Store, idx: u64) -> Result<u32> {
                 skip -= c;
             } else {
                 if skip == 0 {
-                    return Ok(kn);
+                    return Ok((kn, depth + 1));
+                }
+                skip -= 1;
+            }
+        }
+        if !descended {
+            return Err(Error("page tree malformed (kids exhausted)".into()));
+        }
+    }
+    Err(Error("page tree too deep / cyclic".into()))
+}
+
+/// Locate the object number of page `idx` (0-based). Iterative descent.
+pub fn page_obj(store: &Store, idx: u64) -> Result<u32> {
+    page_obj_and_depth(store, idx).map(|(pn, _)| pn)
+}
+
+/// Single-descent resolution of page `idx`: gathers `PageMetrics`, `/Resources`,
+/// `tree_depth`, and `has_annotations` in ONE `/Pages` walk (collecting inherited
+/// attributes on the way down so even 1M-deep trees avoid redundant walks).
+pub(crate) struct PageVisit<'a> {
+    pub page_obj: u32,
+    pub depth: u64,
+    pub metrics: PageMetrics,
+    pub resources: Option<Val<'a>>,
+    pub has_annotations: bool,
+}
+
+pub(crate) fn visit_page<'a>(store: &Store<'a>, idx: u64) -> Result<PageVisit<'a>> {
+    let root = root_pages(store)?;
+    let count = page_count(store)?;
+    if idx >= count {
+        return Err(Error(format!("page {idx} out of range (count {count})")));
+    }
+    let mut node = root;
+    let mut skip = idx;
+    let mut inh = Inherited::default();
+    let mut res_val: Option<Val<'a>> = None;
+
+    let mut update_inh = |d: &crate::lex::Dict<'a>| -> Result<()> {
+        if let Some(x) = d.get(b"MediaBox") {
+            inh.media_box = Some(parse_box(x)?);
+        }
+        if let Some(x) = d.get(b"CropBox") {
+            inh.crop_box = Some(parse_box(x)?);
+        }
+        if let Some(x) = d.get(b"UserUnit") {
+            inh.uu_found = true;
+            inh.user_unit = x.as_f64();
+        }
+        if let Some(x) = d.get(b"Rotate") {
+            inh.rotate_found = true;
+            inh.rotate = x.as_i64();
+        }
+        if let Some(r) = d.get(b"Resources") {
+            res_val = Some(r.clone());
+        }
+        Ok(())
+    };
+
+    let max_steps = (count.saturating_mul(2) + 4096).min(64_000_000);
+    for depth in 0..max_steps {
+        let v = store
+            .get(node)?
+            .ok_or_else(|| Error("pages node missing".into()))?;
+        let dict = v
+            .as_dict()
+            .ok_or_else(|| Error("pages node is not a dict".into()))?;
+        update_inh(dict)?;
+        let kids = dict
+            .get(b"Kids")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| Error("pages node missing /Kids".into()))?;
+        let mut descended = false;
+        for kid in kids {
+            let (kn, _) = kid
+                .as_ref()
+                .ok_or_else(|| Error("kids entry is not a ref".into()))?;
+            let kv = store
+                .get(kn)?
+                .ok_or_else(|| Error("kid object missing".into()))?;
+            let kd = kv
+                .as_dict()
+                .ok_or_else(|| Error("kid is not a dict".into()))?;
+            let is_pages = kd.contains_key(b"Kids")
+                || matches!(kd.get(b"Type"), Some(Val::Name(n)) if &**n == b"Pages");
+            if is_pages {
+                let c = kd
+                    .get_int(b"Count")
+                    .filter(|c| *c >= 0)
+                    .map(|c| c as u64)
+                    .unwrap_or(0);
+                if skip < c {
+                    node = kn;
+                    descended = true;
+                    break;
+                }
+                skip -= c;
+            } else {
+                if skip == 0 {
+                    update_inh(kd)?;
+                    let has_annotations = match resolve_val(store, kd.get(b"Annots"))? {
+                        Some(Val::Array(a)) => !a.is_empty(),
+                        Some(Val::Null) | None => false,
+                        Some(_) => true,
+                    };
+                    let resources = resolve_val(store, res_val.as_ref())?;
+                    let metrics = metrics_from_inherited(&inh)?;
+                    return Ok(PageVisit {
+                        page_obj: kn,
+                        depth: depth + 1,
+                        metrics,
+                        resources,
+                        has_annotations,
+                    });
                 }
                 skip -= 1;
             }
@@ -232,12 +370,7 @@ fn collect_inherited(store: &Store, page: u32) -> Result<Inherited> {
     Ok(out)
 }
 
-/// Page metrics: visible box (CropBox intersect MediaBox) scaled by
-/// `/UserUnit`, with `/Rotate` applied. All arithmetic in `f64`. Inherited
-/// attributes come from one `/Parent` walk (see `collect_inherited`).
-pub fn page_metrics(store: &Store, idx: u64) -> Result<PageMetrics> {
-    let pn = page_obj(store, idx)?;
-    let inh = collect_inherited(store, pn)?;
+fn metrics_from_inherited(inh: &Inherited) -> Result<PageMetrics> {
     let mb = inh
         .media_box
         .ok_or_else(|| Error("no MediaBox reachable".into()))?;
@@ -274,4 +407,13 @@ pub fn page_metrics(store: &Store, idx: u64) -> Result<PageMetrics> {
         box_user: [x0, y0, x1, y1],
         user_unit: uu,
     })
+}
+
+/// Page metrics: visible box (CropBox intersect MediaBox) scaled by
+/// `/UserUnit`, with `/Rotate` applied. All arithmetic in `f64`. Inherited
+/// attributes come from one `/Parent` walk (see `collect_inherited`).
+pub fn page_metrics(store: &Store, idx: u64) -> Result<PageMetrics> {
+    let pn = page_obj(store, idx)?;
+    let inh = collect_inherited(store, pn)?;
+    metrics_from_inherited(&inh)
 }

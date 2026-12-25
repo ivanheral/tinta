@@ -5,13 +5,30 @@
 //! normalizes every geometry it hands to the app to PDF points with origin
 //! bottom-left and y up, so the UI layer never sees engine coordinates.
 
+use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context as _, Result};
 use mupdf::{
-    Colorspace, Document, Matrix, Outline, Page, Quad, TextBlockContent, TextExtractOptions,
-    TextPageFlags,
+    Colorspace, Device, Document, Matrix, Outline, Page, Pixmap, Quad, TextBlockContent,
+    TextExtractOptions, TextPageFlags,
 };
+
+/// Pixel sample buffer returned by `render_arena_pixmap` without copying
+/// MuPDF's underlying pixmap bytes during timed arena runs.
+pub enum ArenaPixmap {
+    Owned(Vec<u8>),
+    MuPdf(Pixmap),
+}
+
+impl ArenaPixmap {
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            ArenaPixmap::Owned(v) => v,
+            ArenaPixmap::MuPdf(pm) => pm.samples(),
+        }
+    }
+}
 
 use crate::outline::{flatten, OutlineItem, OutlineNode};
 
@@ -119,11 +136,11 @@ fn open_document(path: &Path) -> Result<Document> {
 
 /// A loaded PDF document.
 pub struct PdfDoc {
-    doc: Document,
+    doc: OnceCell<Document>,
     /// Own lazy parser (mmap + xref + iterative page index). `None` when the
     /// engine could not parse the file (then MuPDF handles everything, as
-    /// before). The engine answers `page_count`/`page_size_pt` without MuPDF's
-    /// recursive page-tree walk, which stack-overflows on degenerate trees.
+    /// before). When the engine opens the file, MuPDF is opened lazily only
+    /// when a feature requires it (fallback rendering, text search, outline).
     engine: Option<tinta_engine::Doc>,
     source: PathBuf,
 }
@@ -132,14 +149,28 @@ impl PdfDoc {
     /// Open a PDF file from disk.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let doc = open_document(&path)
-            .with_context(|| format!("failed to load PDF: {}", path.display()))?;
         let engine = tinta_engine::Doc::open(&path).ok();
+        let doc = OnceCell::new();
+        if engine.is_none() {
+            let mdoc = open_document(&path)
+                .with_context(|| format!("failed to load PDF: {}", path.display()))?;
+            let _ = doc.set(mdoc);
+        }
         Ok(Self {
             doc,
             engine,
             source: path,
         })
+    }
+
+    fn mupdf_doc(&self) -> Result<&Document> {
+        if let Some(d) = self.doc.get() {
+            return Ok(d);
+        }
+        let d = open_document(&self.source)
+            .with_context(|| format!("failed to load PDF: {}", self.source.display()))?;
+        let _ = self.doc.set(d);
+        Ok(self.doc.get().expect("OnceCell set"))
     }
 
     pub fn source(&self) -> &Path {
@@ -152,8 +183,9 @@ impl PdfDoc {
                 return usize::try_from(n).unwrap_or(usize::MAX);
             }
         }
-        self.doc
-            .page_count()
+        self.mupdf_doc()
+            .ok()
+            .and_then(|d| d.page_count().ok())
             .map(|n| n.max(0) as usize)
             .unwrap_or(0)
     }
@@ -164,7 +196,7 @@ impl PdfDoc {
         if index >= n {
             bail!("page {} out of range", index + 1);
         }
-        self.doc
+        self.mupdf_doc()?
             .load_page(index as i32)
             .with_context(|| format!("failed to load page {}", index + 1))
     }
@@ -203,49 +235,101 @@ impl PdfDoc {
         self.render_pixmap(&page, scale, index, true)
     }
 
+    /// Render a cropped viewport region to RGBA8 pixels for high-zoom viewing.
+    pub fn render_region_rgba(
+        &self,
+        index: usize,
+        target_width_px: u32,
+        crop: (i32, i32, u32, u32),
+    ) -> Result<(Vec<u8>, u32, u32)> {
+        if target_width_px == 0 || crop.2 == 0 || crop.3 == 0 {
+            bail!("target dimensions must be positive");
+        }
+        let page = self.page(index)?;
+        let b = page.bounds()?;
+        let w_pt = (b.x1 - b.x0).max(1.0);
+        let scale = target_width_px as f32 / w_pt;
+        expected_device_size(crop.2 as f64, crop.3 as f64, 1.0)?;
+        let mut pm = Pixmap::new(
+            &Colorspace::device_rgb(),
+            crop.0,
+            crop.1,
+            crop.2 as i32,
+            crop.3 as i32,
+            true,
+        )?;
+        pm.clear_with(255)?;
+        let dev = Device::from_pixmap(&pm)?;
+        page.run(&dev, &Matrix::new_scale(scale, scale))?;
+        Ok((pm.samples().to_vec(), pm.width(), pm.height()))
+    }
+
     /// Render a page as opaque RGB8 (no alpha channel) at an arbitrary scale.
-    /// Returns (samples, width, height, stride, components). The arena uses
-    /// this: its PPM output drops alpha anyway, and skipping the alpha
-    /// channel saves MuPDF's per-pixel blending.
+    /// Returns (samples, width, height, stride, components).
     pub fn render_rgb_scale(
         &self,
         index: usize,
         scale: f32,
     ) -> Result<(Vec<u8>, u32, u32, usize, u8)> {
+        let pm = self.render_rgb_pixmap(index, scale as f64)?;
+        let (w, h, stride, n) = (pm.width(), pm.height(), pm.stride() as usize, pm.n());
+        Ok((pm.samples().to_vec(), w, h, stride, n))
+    }
+
+    fn render_rgb_pixmap(&self, index: usize, scale: f64) -> Result<Pixmap> {
         if !scale.is_finite() || scale <= 0.0 {
             bail!("scale must be positive");
         }
         let page = self.page(index)?;
         let b = page.bounds()?;
-        expected_device_size((b.x1 - b.x0) as f64, (b.y1 - b.y0) as f64, scale as f64)?;
+        expected_device_size((b.x1 - b.x0) as f64, (b.y1 - b.y0) as f64, scale)?;
         let pm = page
             .to_pixmap(
-                &Matrix::new_scale(scale, scale),
+                &Matrix::new_scale(scale as f32, scale as f32),
                 &Colorspace::device_rgb(),
                 false,
-                false,
+                true,
             )
             .with_context(|| format!("failed to render page {}", index + 1))?;
-        let (w, h) = (pm.width(), pm.height());
-        if w == 0 || h == 0 {
+        if pm.width() == 0 || pm.height() == 0 {
             bail!("renderer produced an empty bitmap for page {}", index + 1);
         }
-        Ok((pm.samples().to_vec(), w, h, pm.stride() as usize, pm.n()))
+        Ok(pm)
     }
 
-    /// Render with the engine's own rasterizer (Phase 3): page content →
-    /// `Interp` in device space → RGB over white. Exotic filters and
-    /// device-size overflow error out — callers fall back to MuPDF.
+    /// Render with the engine's own rasterizer via `page_bundle` (single tree
+    /// descent): returns `(rgb_bytes, width, height, tree_depth)`. Errors on
+    /// annotations or unsupported operators so the caller falls back to MuPDF.
     pub fn render_engine_rgb(&self, index: usize, scale: f64) -> Result<(Vec<u8>, u32, u32)> {
-        let engine = self.engine.as_ref().context("engine unavailable")?;
-        let m = engine.page_metrics(index as u64)?;
+        let (res, _) = self.render_engine_bundle(index, scale);
+        res
+    }
+
+    fn render_engine_bundle(&self, index: usize, scale: f64) -> (Result<(Vec<u8>, u32, u32)>, u64) {
+        let Some(engine) = self.engine.as_ref() else {
+            return (Err(anyhow::anyhow!("engine unavailable")), 0);
+        };
         if !(scale.is_finite() && scale > 0.0) {
-            bail!("scale must be positive");
+            return (Err(anyhow::anyhow!("scale must be positive")), 0);
         }
+        let bundle = match engine.page_bundle(index as u64) {
+            Ok(b) => b,
+            Err(e) => return (Err(e.into()), 0),
+        };
+        let depth = bundle.tree_depth;
+        if bundle.has_annotations {
+            return (
+                Err(anyhow::anyhow!(
+                    "page has annotations/widgets; falling back to MuPDF"
+                )),
+                depth,
+            );
+        }
+        let m = bundle.metrics;
         let [x0, y0, x1, y1] = m.box_user;
         let s = scale * m.user_unit;
         if !(s.is_finite() && s > 0.0) {
-            bail!("non-finite user→device scale");
+            return (Err(anyhow::anyhow!("non-finite user→device scale")), depth);
         }
         // User→device matrix per /Rotate (clockwise), y flip included:
         // device_x = a*x + c*y + e, device_y = b*x + d*y + f.
@@ -256,7 +340,7 @@ impl PdfDoc {
                 (y1 - y0) * s,
             ),
             90 => (
-                [0.0, s, -s, 0.0, y1 * s, -x0 * s],
+                [0.0, s, s, 0.0, -y0 * s, -x0 * s],
                 (y1 - y0) * s,
                 (x1 - x0) * s,
             ),
@@ -266,64 +350,72 @@ impl PdfDoc {
                 (y1 - y0) * s,
             ),
             270 => (
-                [0.0, -s, s, 0.0, -y0 * s, x1 * s],
+                [0.0, -s, -s, 0.0, y1 * s, x1 * s],
                 (y1 - y0) * s,
                 (x1 - x0) * s,
             ),
-            r => bail!("unsupported /Rotate {r}"),
+            r => return (Err(anyhow::anyhow!("unsupported /Rotate {r}")), depth),
         };
         let w_px = (w_pt.round() as i64).clamp(1, i64::from(u32::MAX)) as u32;
         let h_px = (h_pt.round() as i64).clamp(1, i64::from(u32::MAX)) as u32;
         if (w_px as u64) * (h_px as u64) > MAX_ENGINE_RENDER_PX {
-            bail!("engine render exceeds the device-pixel budget");
+            return (
+                Err(anyhow::anyhow!(
+                    "engine render exceeds the device-pixel budget"
+                )),
+                depth,
+            );
         }
-        let content = engine.page_contents(index as u64)?;
-        let shadings = engine.page_shadings(index as u64)?;
-        let xobjects = engine.page_xobjects(index as u64)?;
-        let gstates = engine.page_gstates(index as u64)?;
-        let images = engine.page_images(index as u64)?;
-        let fonts = engine.page_fonts(index as u64)?;
-        // Pass the user→device matrix straight to the interpreter (no ASCII
-        // `cm` serialization, no content-stream copy).
-        let img =
-            tinta_engine::raster::interp::Interp::with_initial_ctm(w_px, h_px, &shadings, mat)
-                .with_xobjects(xobjects)
-                .with_gstates(gstates)
-                .with_images(images)
-                .with_fonts(fonts)
-                .with_image_path(self.source.clone())
-                .run(&content)?;
-        Ok((img.data, img.width, img.height))
+        let img = match tinta_engine::raster::interp::Interp::with_initial_ctm(
+            w_px,
+            h_px,
+            &bundle.shadings,
+            mat,
+        )
+        .with_xobjects(bundle.xobjects)
+        .with_gstates(bundle.gstates)
+        .with_images(bundle.images)
+        .with_fonts(bundle.fonts)
+        .with_patterns(bundle.patterns)
+        .with_image_path(self.source.clone())
+        .run(&bundle.content)
+        {
+            Ok(img) => img,
+            Err(e) => return (Err(e.into()), depth),
+        };
+        (Ok((img.data, img.width, img.height)), depth)
     }
 
-    /// Arena render selection: the engine goes first — its strict `Interp`
-    /// contract errors on anything it cannot paint (text, inline images,
-    /// XObjects, transparency, non-type-1 shadings), so a failure honestly
-    /// falls back to MuPDF instead of painting a blank page. Huge/degenerate
-    /// page trees crash MuPDF's recursive walk, so there the engine error is
-    /// propagated rather than falling into MuPDF.
+    /// Arena render selection without copying MuPDF pixmap buffers.
+    pub fn render_arena_pixmap(
+        &self,
+        index: usize,
+        scale: f64,
+    ) -> Result<(ArenaPixmap, u32, u32, usize, u8)> {
+        let (engine_res, tree_depth) = self.render_engine_bundle(index, scale);
+        let page_huge = matches!(
+            &self.engine,
+            Some(e) if e.page_count().unwrap_or(0) > ARENA_ENGINE_FIRST_PAGES
+        );
+        match engine_res {
+            Ok((d, w, h)) => Ok((ArenaPixmap::Owned(d), w, h, (w as usize) * 3, 3)),
+            Err(_) if !page_huge && tree_depth <= 128 => {
+                let pm = self.render_rgb_pixmap(index, scale)?;
+                let (w, h, stride, n) = (pm.width(), pm.height(), pm.stride() as usize, pm.n());
+                Ok((ArenaPixmap::MuPdf(pm), w, h, stride, n))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Legacy wrapper returning an owned `Vec<u8>`.
     pub fn render_arena_rgb(
         &self,
         index: usize,
         scale: f32,
     ) -> Result<(Vec<u8>, u32, u32, usize, u8)> {
-        let engine = || {
-            self.render_engine_rgb(index, scale as f64)
-                .map(|(d, w, h)| (d, w, h, (w as usize) * 3, 3))
-        };
-        let mupdf = || self.render_rgb_scale(index, scale);
-        // MuPDF's page-tree walk stack-overflows on degenerate trees (the
-        // `infinito` monster); the engine indexes them iteratively. There we
-        // must not fall back into MuPDF — propagate the engine's error.
-        let huge_tree = matches!(
-            &self.engine,
-            Some(e) if e.page_count().unwrap_or(0) > ARENA_ENGINE_FIRST_PAGES
-        );
-        match engine() {
-            Ok(r) => Ok(r),
-            Err(_) if !huge_tree => mupdf(),
-            Err(e) => Err(e),
-        }
+        let (pm, w, h, stride, comps) = self.render_arena_pixmap(index, scale as f64)?;
+        Ok((pm.as_slice().to_vec(), w, h, stride, comps))
     }
 
     fn render_pixmap(
@@ -382,8 +474,10 @@ impl PdfDoc {
 
         let mut budget = 5000usize;
         let mut nodes = Vec::new();
-        if let Ok(items) = self.doc.outlines() {
-            walk(&items, 0, &mut budget, &mut nodes);
+        if let Ok(doc) = self.mupdf_doc() {
+            if let Ok(items) = doc.outlines() {
+                walk(&items, 0, &mut budget, &mut nodes);
+            }
         }
         flatten(&nodes)
     }

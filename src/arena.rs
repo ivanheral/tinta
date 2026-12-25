@@ -95,15 +95,18 @@ fn guardar(
             "el búfer de píxeles es más pequeño que las dimensiones declaradas",
         ));
     }
-    let mut f = std::io::BufWriter::new(std::fs::File::create(format!("{prefijo}_p{n}.ppm"))?);
+    let mut f = std::io::BufWriter::with_capacity(
+        256 * 1024,
+        std::fs::File::create(format!("{prefijo}_p{n}.ppm"))?,
+    );
     write!(f, "P6\n{w} {h}\n255\n")?;
     let packed = stride == row && comps == 3;
-    let mut fila = Vec::with_capacity(row);
-    for y in 0..h {
-        let base = y * stride;
-        if packed {
-            f.write_all(&samples[base..base + row])?;
-        } else {
+    if packed {
+        f.write_all(&samples[..h * row])?;
+    } else {
+        let mut fila = Vec::with_capacity(row);
+        for y in 0..h {
+            let base = y * stride;
             fila.clear();
             for x in 0..w {
                 let px = base + x * comps as usize;
@@ -170,14 +173,14 @@ pub fn run(args: &[String]) -> i32 {
         // Validated in f64: absurd page/transform numbers fail here with a
         // clean arena error instead of reaching MuPDF's allocator.
         let escala = match escala_valida(w_pt, h_pt, lado) {
-            Some(e) => e as f32,
+            Some(e) => e,
             None => {
                 error("pagina", n, "dimensiones de página/escala no válidas");
                 errores += 1;
                 continue;
             }
         };
-        let (samples, w, h, stride, comps) = match doc.render_arena_rgb(n - 1, escala) {
+        let (samples, w, h, stride, comps) = match doc.render_arena_pixmap(n - 1, escala) {
             Ok(r) => r,
             Err(e) => {
                 error("pagina", n, &format!("{e:#}"));
@@ -186,7 +189,7 @@ pub fn run(args: &[String]) -> i32 {
             }
         };
         let s = t.elapsed().as_secs_f64();
-        if let Err(e) = guardar(prefijo, n, w, h, &samples, stride, comps) {
+        if let Err(e) = guardar(prefijo, n, w, h, samples.as_slice(), stride, comps) {
             error("pagina", n, &format!("no se pudo escribir el PPM: {e}"));
             errores += 1;
             continue;

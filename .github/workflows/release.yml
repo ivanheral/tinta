@@ -24,8 +24,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: System deps (Ubuntu)
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev
       - name: Build (release)
-        run: cargo build --release
+        if: matrix.os != 'macos-latest'
+        run: cargo build --release --locked
+      - name: Build (macOS universal)
+        if: matrix.os == 'macos-latest'
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
       - name: Package (Windows)
         if: matrix.os == 'windows-latest'
         shell: bash
@@ -34,6 +44,7 @@ jobs:
           cp target/release/tinta.exe dist/
           cp LICENSE README.md dist/
           cd dist && 7z a ../${{ matrix.artifact }} *
+          cd .. && sha256sum ${{ matrix.artifact }} > ${{ matrix.artifact }}.sha256
       - name: Package (Linux)
         if: matrix.os == 'ubuntu-latest'
         run: |
@@ -41,18 +52,43 @@ jobs:
           cp target/release/tinta dist/
           cp LICENSE README.md dist/
           tar -czf ${{ matrix.artifact }} -C dist .
+          sha256sum ${{ matrix.artifact }} > ${{ matrix.artifact }}.sha256
       - name: Package (macOS)
         if: matrix.os == 'macos-latest'
         run: |
+          VER="${GITHUB_REF_NAME#v}"
+          VER="${VER:-0.4.0}"
           mkdir -p dist/Tinta.app/Contents/MacOS
-          cp target/release/tinta dist/Tinta.app/Contents/MacOS/
+          lipo -create \
+            target/aarch64-apple-darwin/release/tinta \
+            target/x86_64-apple-darwin/release/tinta \
+            -output dist/Tinta.app/Contents/MacOS/tinta
+          cat > dist/Tinta.app/Contents/Info.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Tinta</string>
+            <key>CFBundleDisplayName</key><string>Tinta</string>
+            <key>CFBundleIdentifier</key><string>io.github.ivanheral.tinta</string>
+            <key>CFBundleVersion</key><string>${VER}</string>
+            <key>CFBundleShortVersionString</key><string>${VER}</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleExecutable</key><string>tinta</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
           cp LICENSE README.md dist/
-          zip -r ${{ matrix.artifact }} dist
+          (cd dist && zip -r ../${{ matrix.artifact }} .)
+          shasum -a 256 ${{ matrix.artifact }} > ${{ matrix.artifact }}.sha256
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: ${{ matrix.artifact }}
+          path: |
+            ${{ matrix.artifact }}
+            ${{ matrix.artifact }}.sha256
 
   release:
     needs: build

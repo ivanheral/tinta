@@ -21,6 +21,7 @@ pub mod font;
 pub mod gstate;
 pub mod lex;
 pub mod pages;
+pub mod pattern;
 pub mod raster;
 pub mod shade;
 pub mod store;
@@ -55,11 +56,9 @@ impl Doc {
             xref,
             // Object-stream cache. The budget is a cap, not a pre-allocation:
             // normal PDFs touch a handful of streams and stay tiny. Pathological
-            // page trees (infinito: ~2228 streams, ~1 GB decompressed) are
-            // random-access bound — a small budget evicts and re-decompresses
-            // the same streams repeatedly (~50% misses at 64 MiB). A larger
-            // budget keeps streams resident so each decompresses ~once.
-            cache: RefCell::new(StmCache::new(512 * 1024 * 1024)),
+            // page trees (infinito: ~2228 streams, ~1 GB decompressed) fit
+            // comfortably in 1 GiB without thrashing.
+            cache: RefCell::new(StmCache::new(1024 * 1024 * 1024)),
         })
     }
 
@@ -84,6 +83,44 @@ impl Doc {
     pub fn page_metrics(&self, idx: u64) -> Result<PageMetrics> {
         let store = self.store();
         pages::page_metrics(&store, idx)
+    }
+
+    /// All page data needed for rendering resolved in ONE tree descent.
+    pub fn page_bundle(&self, idx: u64) -> Result<PageBundle> {
+        let store = self.store();
+        let visit = pages::visit_page(&store, idx)?;
+        let content = content::page_contents(&store, visit.page_obj)?;
+        let (shadings, xobjects, gstates, fonts, images, patterns) = match visit.resources.as_ref()
+        {
+            Some(res) => (
+                shade::shadings_from_res(&store, res)?,
+                xobject::xobjects_from_res(&store, res)?,
+                gstate::gstates_from_res(&store, res, 0)?,
+                font::fonts_from_res(&store, res)?,
+                xobject::images_from_res(&store, res)?,
+                pattern::patterns_from_res(&store, res)?,
+            ),
+            None => (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+        };
+        Ok(PageBundle {
+            metrics: visit.metrics,
+            tree_depth: visit.depth,
+            has_annotations: visit.has_annotations,
+            content,
+            shadings,
+            xobjects,
+            gstates,
+            fonts,
+            images,
+            patterns,
+        })
     }
 
     /// Object at `num`, for callers that need raw objects.
@@ -144,6 +181,13 @@ impl Doc {
         xobject::page_images(&store, obj)
     }
 
+    /// The page's `/Resources/Pattern` tiling pattern entries.
+    pub fn page_patterns(&self, idx: u64) -> Result<Vec<(Vec<u8>, pattern::Pattern)>> {
+        let store = self.store();
+        let obj = pages::page_obj(&store, idx)?;
+        pattern::page_patterns(&store, obj)
+    }
+
     /// Resolve a single object as a Form XObject (decoded content plus
     /// `/Matrix`/`/BBox`), for soft-mask `/G` sources referenced by object
     /// number. `None` when the object is absent or not a `/Form` stream.
@@ -151,6 +195,20 @@ impl Doc {
         let store = self.store();
         xobject::resolve_form(&store, obj)
     }
+}
+
+/// Single-descent bundle of everything needed to render page `idx`.
+pub struct PageBundle {
+    pub metrics: PageMetrics,
+    pub tree_depth: u64,
+    pub has_annotations: bool,
+    pub content: Vec<u8>,
+    pub shadings: Vec<shade::Shading>,
+    pub xobjects: Vec<xobject::XObject>,
+    pub gstates: Vec<gstate::ExtGState>,
+    pub fonts: Vec<(Vec<u8>, font::Font)>,
+    pub images: Vec<xobject::ImageX>,
+    pub patterns: Vec<(Vec<u8>, pattern::Pattern)>,
 }
 
 /// Convenience: open + page count in one call, mapping errors to a string.
