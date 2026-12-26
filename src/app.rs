@@ -1573,12 +1573,13 @@ impl eframe::App for TintaApp {
             self.ensure_textures(ui.ctx(), &lay, top, bottom, avail.x, ppp);
 
             // Precompute paint data (avoids borrowing self inside the closure).
+            struct DrawPage {
+                page: PageBox,
+                tex: Option<egui::TextureHandle>,
+                tile: Option<(egui::TextureHandle, egui::Rect)>,
+            }
             let night = self.state.night;
-            let draw: Vec<(
-                PageBox,
-                Option<egui::TextureHandle>,
-                Option<(egui::TextureHandle, egui::Rect)>,
-            )> = lay
+            let draw: Vec<DrawPage> = lay
                 .boxes
                 .iter()
                 .enumerate()
@@ -1586,7 +1587,11 @@ impl eframe::App for TintaApp {
                     let i = lay.first + k;
                     let vis = b.bottom() > top && b.y < bottom;
                     if !vis {
-                        return (*b, None, None);
+                        return DrawPage {
+                            page: *b,
+                            tex: None,
+                            tile: None,
+                        };
                     }
                     let ideal_w = self.desired_pixel_width(i, avail.x, ppp);
                     let base_w = ideal_w.min(MAX_TEX_W);
@@ -1623,7 +1628,11 @@ impl eframe::App for TintaApp {
                     } else {
                         None
                     };
-                    (*b, base_tex, tile_tex)
+                    DrawPage {
+                        page: *b,
+                        tex: base_tex,
+                        tile: tile_tex,
+                    }
                 })
                 .collect();
             let hl = self.search.current_hit().map(|h| (h.page, h.quad));
@@ -1652,13 +1661,14 @@ impl eframe::App for TintaApp {
                 );
                 let painter = ui.painter();
                 let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-                for (b, tex, tile) in &draw {
+                for item in &draw {
+                    let b = &item.page;
                     let r = egui::Rect::from_min_size(
                         origin + egui::vec2(b.x, b.y),
                         egui::vec2(b.w, b.h),
                     );
                     painter.rect_filled(r.translate(egui::vec2(0.0, 3.0)).expand(2.0), 6.0, shadow);
-                    match tex {
+                    match &item.tex {
                         Some(t) => {
                             painter.image(t.id(), r, uv, egui::Color32::WHITE);
                         }
@@ -1666,7 +1676,7 @@ impl eframe::App for TintaApp {
                             painter.rect_filled(r, 0.0, self.theme.paper());
                         }
                     }
-                    if let Some((tt, rel)) = tile {
+                    if let Some((tt, rel)) = &item.tile {
                         let tr = egui::Rect::from_min_size(
                             origin + egui::vec2(b.x + rel.min.x, b.y + rel.min.y),
                             rel.size(),
