@@ -20,6 +20,7 @@ pub mod file;
 pub mod font;
 pub mod gstate;
 pub mod lex;
+pub mod ocg;
 pub mod pages;
 pub mod pattern;
 pub mod raster;
@@ -90,25 +91,28 @@ impl Doc {
         let store = self.store();
         let visit = pages::visit_page(&store, idx)?;
         let content = content::page_contents(&store, visit.page_obj)?;
-        let (shadings, xobjects, gstates, fonts, images, patterns) = match visit.resources.as_ref()
-        {
-            Some(res) => (
-                shade::shadings_from_res(&store, res)?,
-                xobject::xobjects_from_res(&store, res)?,
-                gstate::gstates_from_res(&store, res, 0)?,
-                font::fonts_from_res(&store, res)?,
-                xobject::images_from_res(&store, res)?,
-                pattern::patterns_from_res(&store, res)?,
-            ),
-            None => (
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            ),
-        };
+        let oc_cfg = ocg::OcConfig::from_catalog(&store)?;
+        let (shadings, xobjects, gstates, fonts, images, patterns, oc_props) =
+            match visit.resources.as_ref() {
+                Some(res) => (
+                    shade::shadings_from_res(&store, res)?,
+                    xobject::xobjects_from_res(&store, res)?,
+                    gstate::gstates_from_res(&store, res, 0)?,
+                    font::fonts_from_res(&store, res)?,
+                    xobject::images_from_res(&store, res)?,
+                    pattern::patterns_from_res(&store, res)?,
+                    ocg::properties_from_res(&store, res, &oc_cfg)?,
+                ),
+                None => (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+            };
         Ok(PageBundle {
             metrics: visit.metrics,
             tree_depth: visit.depth,
@@ -120,6 +124,7 @@ impl Doc {
             fonts,
             images,
             patterns,
+            oc_props,
         })
     }
 
@@ -209,6 +214,7 @@ pub struct PageBundle {
     pub fonts: Vec<(Vec<u8>, font::Font)>,
     pub images: Vec<xobject::ImageX>,
     pub patterns: Vec<(Vec<u8>, pattern::Pattern)>,
+    pub oc_props: Vec<(Vec<u8>, Option<bool>)>,
 }
 
 /// Convenience: open + page count in one call, mapping errors to a string.

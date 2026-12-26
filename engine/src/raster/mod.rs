@@ -329,6 +329,10 @@ pub fn render_region_bbox(
     }
 
     scratch.edges.clear();
+    let mut ex0 = f64::INFINITY;
+    let mut ey0 = f64::INFINITY;
+    let mut ex1 = f64::NEG_INFINITY;
+    let mut ey1 = f64::NEG_INFINITY;
     for sub in sp {
         let n = sub.pts.len();
         if n < 2 {
@@ -338,8 +342,36 @@ pub fn render_region_bbox(
             push_edge(&mut scratch.edges, sub.pts[i], sub.pts[i + 1]);
         }
     }
-    scratch.edges.retain(|e| e.ymax > dy0 && e.ymin < dy1);
+    scratch.edges.retain(|e| {
+        if e.ymax > dy0 && e.ymin < dy1 {
+            ex0 = ex0.min(e.x0.min(e.x1));
+            ex1 = ex1.max(e.x0.max(e.x1));
+            ey0 = ey0.min(e.ymin);
+            ey1 = ey1.max(e.ymax);
+            true
+        } else {
+            false
+        }
+    });
     if scratch.edges.is_empty() {
+        return None;
+    }
+    // Tighten raster window to the actual active edges' bounding box (massive
+    // win for thin horizontal/vertical lines like `guiones`).
+    let dx0 = dx0.max(ex0);
+    let dy0 = dy0.max(ey0);
+    let dx1 = dx1.min(ex1);
+    let dy1 = dy1.min(ey1);
+    if dx1 <= dx0 || dy1 <= dy0 {
+        return None;
+    }
+    let rx0 = (dx0.floor() as i64).max(0).max(rx0 as i64) as usize;
+    let ry0 = (dy0.floor() as i64).max(0).max(ry0 as i64) as usize;
+    let rx1 = (dx1.ceil() as i64).min(width as i64).min(rx1 as i64) as usize;
+    let ry1 = (dy1.ceil() as i64).min(height as i64).min(ry1 as i64) as usize;
+    let bw = rx1.saturating_sub(rx0);
+    let bh = ry1.saturating_sub(ry0);
+    if bw == 0 || bh == 0 {
         return None;
     }
     if scratch.edges.len() >= 4096 {
@@ -363,7 +395,11 @@ pub fn render_region_bbox(
 
     let edges = &scratch.edges;
     let par = par_threads();
-    let threads = par.min(bh / PAR_ROWS_PER_THREAD);
+    let threads = if edges.len() >= 512 {
+        par.min(bh / PAR_ROWS_PER_THREAD)
+    } else {
+        1
+    };
     if threads < 2 {
         sweep_band_window(
             edges,
@@ -412,6 +448,459 @@ pub fn render_region_bbox(
             });
     }
     Some((rx0, ry0, rx1, ry1))
+}
+
+/// Deferred opaque interior fill flushed on pixels leaving `acc == 255` while
+/// narrowing a clip mask (exact overdraw elimination for nested clips).
+pub struct ClipPendingFill<'a> {
+    pub rgb: [u8; 3],
+    pub out: &'a mut [u8],
+    pub ga: Option<&'a mut [u8]>,
+}
+
+/// Zero `row_slice[from..to]`; if `pending` is set, flush its opaque RGB onto
+/// any pixel whose clip mask was `255` before zeroing it.
+#[inline]
+pub(crate) fn zero_clip_slice(
+    row_slice: &mut [u8],
+    row_base: usize,
+    from: usize,
+    to: usize,
+    pending: &mut Option<ClipPendingFill<'_>>,
+) {
+    if from >= to {
+        return;
+    }
+    let Some(pf) = pending.as_mut() else {
+        row_slice[from..to].fill(0);
+        return;
+    };
+    let mut x = from;
+    while x + 8 <= to {
+        let word = u64::from_ne_bytes(row_slice[x..x + 8].try_into().unwrap());
+        if word == 0 {
+            x += 8;
+            continue;
+        }
+        for k in 0..8 {
+            let xx = x + k;
+            let v = row_slice[xx];
+            if v != 0 {
+                if v == 255 {
+                    let idx = row_base + xx;
+                    let o = idx * 3;
+                    pf.out[o] = pf.rgb[0];
+                    pf.out[o + 1] = pf.rgb[1];
+                    pf.out[o + 2] = pf.rgb[2];
+                    if let Some(g) = pf.ga.as_deref_mut() {
+                        g[idx] = 255;
+                    }
+                }
+                row_slice[xx] = 0;
+            }
+        }
+        x += 8;
+    }
+    while x < to {
+        let v = row_slice[x];
+        if v != 0 {
+            if v == 255 {
+                let idx = row_base + x;
+                let o = idx * 3;
+                pf.out[o] = pf.rgb[0];
+                pf.out[o + 1] = pf.rgb[1];
+                pf.out[o + 2] = pf.rgb[2];
+                if let Some(g) = pf.ga.as_deref_mut() {
+                    g[idx] = 255;
+                }
+            }
+            row_slice[x] = 0;
+        }
+        x += 1;
+    }
+}
+
+/// Intersect polygon coverage directly into a page-sized clip mask `acc`
+/// (`width * height`) without allocating/zeroing a full-page coverage buffer
+/// or touching fully-covered interior pixels. Exact equivalent of rendering
+/// `sp` inside `region` and multiplying `acc = acc * cov / 255`.
+/// When `pending` is `Some`, pixels leaving `acc == 255` receive the deferred
+/// opaque fill immediately. When `aa_pixels` is `Some`, every pixel entering
+/// `0 < acc < 255` for the first time is recorded (zero duplicates).
+/// Returns the tightened non-empty device bbox `(x0, y0, x1, y1)`, or `None`
+/// if the clip becomes empty.
+#[allow(clippy::too_many_arguments)]
+pub fn intersect_clip_spans(
+    sp: &[SubPath],
+    width: u32,
+    height: u32,
+    rule: FillRule,
+    acc: &mut [u8],
+    region: (f64, f64, f64, f64),
+    first_clip: bool,
+    scratch: &mut RasterScratch,
+    mut pending: Option<ClipPendingFill<'_>>,
+    mut aa_pixels: Option<&mut Vec<u32>>,
+) -> Option<(usize, usize, usize, usize)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let dx0 = region.0.max(0.0);
+    let dy0 = region.1.max(0.0);
+    let dx1 = region.2.min(width as f64);
+    let dy1 = region.3.min(height as f64);
+    if dx1 <= dx0 || dy1 <= dy0 {
+        return None;
+    }
+    scratch.edges.clear();
+    let mut ex0 = f64::INFINITY;
+    let mut ey0 = f64::INFINITY;
+    let mut ex1 = f64::NEG_INFINITY;
+    let mut ey1 = f64::NEG_INFINITY;
+    for sub in sp {
+        let n = sub.pts.len();
+        if n < 2 {
+            continue;
+        }
+        for i in 0..n - 1 {
+            push_edge(&mut scratch.edges, sub.pts[i], sub.pts[i + 1]);
+        }
+    }
+    scratch.edges.retain(|e| {
+        if e.ymax > dy0 && e.ymin < dy1 {
+            ex0 = ex0.min(e.x0.min(e.x1));
+            ex1 = ex1.max(e.x0.max(e.x1));
+            ey0 = ey0.min(e.ymin);
+            ey1 = ey1.max(e.ymax);
+            true
+        } else {
+            false
+        }
+    });
+    if scratch.edges.is_empty() {
+        return None;
+    }
+    let dx0 = dx0.max(ex0);
+    let dy0 = dy0.max(ey0);
+    let dx1 = dx1.min(ex1);
+    let dy1 = dy1.min(ey1);
+    if dx1 <= dx0 || dy1 <= dy0 {
+        return None;
+    }
+    let rx0 = (dx0.floor() as i64).max(0) as usize;
+    let ry0 = (dy0.floor() as i64).max(0) as usize;
+    let rx1 = (dx1.ceil() as i64).min(width as i64) as usize;
+    let ry1 = (dy1.ceil() as i64).min(height as i64) as usize;
+    if rx1 <= rx0 || ry1 <= ry0 {
+        return None;
+    }
+    scratch.edges.sort_unstable_by(|a, b| {
+        a.ymin
+            .partial_cmp(&b.ymin)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let w = width as usize;
+    let active = &mut scratch.active;
+    let crossings = &mut scratch.crossings;
+    active.clear();
+    let mut idx = 0usize;
+    let mut min_x = usize::MAX;
+    let mut min_y = usize::MAX;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+
+    for row in ry0..ry1 {
+        let yc = row as f64 + 0.5;
+        while idx < scratch.edges.len() && scratch.edges[idx].ymin <= yc {
+            let e = scratch.edges[idx];
+            idx += 1;
+            if e.ymax > yc {
+                let dy = e.ymax - e.ymin;
+                let dx_dy = if dy > 0.0 { (e.x1 - e.x0) / dy } else { 0.0 };
+                let x = e.x0 + (yc - e.ymin) * dx_dy;
+                active.push(ActiveEdge {
+                    ymax: e.ymax,
+                    x,
+                    dx_dy,
+                    dir: e.dir,
+                });
+            }
+        }
+        active.retain(|e| e.ymax > yc);
+        let row_slice = &mut acc[row * w..row * w + w];
+        let row_base = row * w;
+        if active.is_empty() {
+            if !first_clip {
+                zero_clip_slice(row_slice, row_base, rx0, rx1, &mut pending);
+            }
+            continue;
+        }
+        crossings.clear();
+        for ae in active.iter_mut() {
+            crossings.push((ae.x, ae.dir));
+            ae.x += ae.dx_dy;
+        }
+        if crossings.len() <= 64 {
+            for i in 1..crossings.len() {
+                let mut j = i;
+                while j > 0 && crossings[j - 1].0 > crossings[j].0 {
+                    crossings.swap(j - 1, j);
+                    j -= 1;
+                }
+            }
+        } else {
+            crossings.sort_unstable_by(|a, b| {
+                a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+        let mut winding = 0i32;
+        let mut was_inside = false;
+        let mut span_start = 0.0f64;
+        // Zero everything strictly before `zero_from` as we walk sorted spans.
+        let mut zero_from = rx0;
+        // Pending fractional coverage for a single pixel (handles adjacent sub-pixel spans).
+        let mut pend_px: usize = usize::MAX;
+        let mut pend_cov: f64 = 0.0;
+        let mut row_min = usize::MAX;
+        let mut row_max = 0usize;
+        let flush_pend = |row_slice: &mut [u8],
+                          px: usize,
+                          cov: f64,
+                          first_clip: bool,
+                          row_min: &mut usize,
+                          row_max: &mut usize,
+                          pending: &mut Option<ClipPendingFill<'_>>,
+                          aa_pixels: &mut Option<&mut Vec<u32>>| {
+            let c8 = (cov * 255.0).round().clamp(0.0, 255.0) as u32;
+            if c8 == 0 {
+                if !first_clip {
+                    if row_slice[px] == 255 {
+                        if let Some(pf) = pending.as_mut() {
+                            let idx = row_base + px;
+                            let o = idx * 3;
+                            pf.out[o] = pf.rgb[0];
+                            pf.out[o + 1] = pf.rgb[1];
+                            pf.out[o + 2] = pf.rgb[2];
+                            if let Some(g) = pf.ga.as_deref_mut() {
+                                g[idx] = 255;
+                            }
+                        }
+                    }
+                    row_slice[px] = 0;
+                }
+            } else if first_clip {
+                row_slice[px] = c8 as u8;
+                if c8 < 255 {
+                    if let Some(aa) = aa_pixels.as_deref_mut() {
+                        aa.push((row_base + px) as u32);
+                    }
+                }
+                *row_min = (*row_min).min(px);
+                *row_max = (*row_max).max(px);
+            } else if row_slice[px] != 0 {
+                let old = row_slice[px];
+                let nv = ((old as u32 * c8) / 255) as u8;
+                if old == 255 && nv < 255 {
+                    if let Some(pf) = pending.as_mut() {
+                        let idx = row_base + px;
+                        let o = idx * 3;
+                        pf.out[o] = pf.rgb[0];
+                        pf.out[o + 1] = pf.rgb[1];
+                        pf.out[o + 2] = pf.rgb[2];
+                        if let Some(g) = pf.ga.as_deref_mut() {
+                            g[idx] = 255;
+                        }
+                    }
+                    if nv > 0 {
+                        if let Some(aa) = aa_pixels.as_deref_mut() {
+                            aa.push((row_base + px) as u32);
+                        }
+                    }
+                }
+                row_slice[px] = nv;
+                if nv != 0 {
+                    *row_min = (*row_min).min(px);
+                    *row_max = (*row_max).max(px);
+                }
+            }
+        };
+        for &(x, dir) in crossings.iter() {
+            winding += dir;
+            let now_inside = match rule {
+                FillRule::Nonzero => winding != 0,
+                FillRule::EvenOdd => winding % 2 != 0,
+            };
+            if !was_inside && now_inside {
+                span_start = x;
+            } else if was_inside && !now_inside {
+                let xs = span_start.max(dx0);
+                let xe = x.min(dx1);
+                if xe > xs {
+                    let p0 = (xs.floor() as i64).max(rx0 as i64) as usize;
+                    let p1 = (xe.floor() as i64).clamp(rx0 as i64, (rx1 - 1) as i64) as usize;
+                    if p0 > zero_from {
+                        if pend_px != usize::MAX {
+                            flush_pend(
+                                row_slice,
+                                pend_px,
+                                pend_cov,
+                                first_clip,
+                                &mut row_min,
+                                &mut row_max,
+                                &mut pending,
+                                &mut aa_pixels,
+                            );
+                            if pend_px + 1 > zero_from {
+                                zero_from = pend_px + 1;
+                            }
+                            pend_px = usize::MAX;
+                            pend_cov = 0.0;
+                        }
+                        if !first_clip && p0 > zero_from {
+                            zero_clip_slice(row_slice, row_base, zero_from, p0, &mut pending);
+                        }
+                        zero_from = p0;
+                    }
+                    if p0 == p1 {
+                        let ov = xe - xs;
+                        if pend_px == p0 {
+                            pend_cov += ov;
+                        } else {
+                            if pend_px != usize::MAX {
+                                flush_pend(
+                                    row_slice,
+                                    pend_px,
+                                    pend_cov,
+                                    first_clip,
+                                    &mut row_min,
+                                    &mut row_max,
+                                    &mut pending,
+                                    &mut aa_pixels,
+                                );
+                            }
+                            pend_px = p0;
+                            pend_cov = ov;
+                        }
+                        zero_from = zero_from.max(p0 + 1);
+                    } else {
+                        // Left partial pixel `p0`.
+                        let ov_l = (p0 as f64 + 1.0) - xs;
+                        if ov_l >= 1.0 - 1e-6 && pend_px != p0 {
+                            if pend_px != usize::MAX {
+                                flush_pend(
+                                    row_slice,
+                                    pend_px,
+                                    pend_cov,
+                                    first_clip,
+                                    &mut row_min,
+                                    &mut row_max,
+                                    &mut pending,
+                                    &mut aa_pixels,
+                                );
+                                pend_px = usize::MAX;
+                                pend_cov = 0.0;
+                            }
+                            if first_clip {
+                                row_slice[p0] = 255;
+                            }
+                            row_min = row_min.min(p0);
+                            row_max = row_max.max(p0);
+                        } else if pend_px == p0 {
+                            pend_cov += ov_l;
+                            flush_pend(
+                                row_slice,
+                                pend_px,
+                                pend_cov,
+                                first_clip,
+                                &mut row_min,
+                                &mut row_max,
+                                &mut pending,
+                                &mut aa_pixels,
+                            );
+                            pend_px = usize::MAX;
+                            pend_cov = 0.0;
+                        } else {
+                            if pend_px != usize::MAX {
+                                flush_pend(
+                                    row_slice,
+                                    pend_px,
+                                    pend_cov,
+                                    first_clip,
+                                    &mut row_min,
+                                    &mut row_max,
+                                    &mut pending,
+                                    &mut aa_pixels,
+                                );
+                                pend_px = usize::MAX;
+                                pend_cov = 0.0;
+                            }
+                            flush_pend(
+                                row_slice,
+                                p0,
+                                ov_l,
+                                first_clip,
+                                &mut row_min,
+                                &mut row_max,
+                                &mut pending,
+                                &mut aa_pixels,
+                            );
+                        }
+                        // Fully-covered interior `[p0 + 1..p1)`: untouched if !first_clip!
+                        let full_end = if xe >= p1 as f64 + 1.0 - 1e-6 {
+                            p1 + 1
+                        } else {
+                            p1
+                        };
+                        if p0 + 1 < full_end {
+                            if first_clip {
+                                row_slice[p0 + 1..full_end].fill(255);
+                            }
+                            row_min = row_min.min(p0 + 1);
+                            row_max = row_max.max(full_end - 1);
+                        }
+                        if full_end == p1 {
+                            let ov_r = xe - p1 as f64;
+                            if ov_r > 0.0 {
+                                pend_px = p1;
+                                pend_cov = ov_r;
+                            }
+                            zero_from = zero_from.max(p1 + 1);
+                        } else {
+                            zero_from = zero_from.max(full_end);
+                        }
+                    }
+                }
+            }
+            was_inside = now_inside;
+        }
+        if pend_px != usize::MAX {
+            flush_pend(
+                row_slice,
+                pend_px,
+                pend_cov,
+                first_clip,
+                &mut row_min,
+                &mut row_max,
+                &mut pending,
+                &mut aa_pixels,
+            );
+            zero_from = zero_from.max(pend_px + 1);
+        }
+        if !first_clip && zero_from < rx1 {
+            zero_clip_slice(row_slice, row_base, zero_from, rx1, &mut pending);
+        }
+        if row_min <= row_max {
+            min_x = min_x.min(row_min);
+            max_x = max_x.max(row_max);
+            min_y = min_y.min(row);
+            max_y = max_y.max(row);
+        }
+    }
+    if min_x <= max_x && min_y <= max_y {
+        Some((min_x, min_y, max_x + 1, max_y + 1))
+    } else {
+        None
+    }
 }
 
 /// Rasterize subpaths into a coverage buffer (full page).

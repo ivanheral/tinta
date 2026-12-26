@@ -29,6 +29,9 @@ const RES_DEPTH_CAP: usize = 32;
 /// One resolved `/XObject` entry (subtype `/Form`).
 #[derive(Clone, Debug)]
 pub struct XObject {
+    /// Indirect PDF object number (0 for inline/synthetic forms). Used to key
+    /// isolated transparency-group caches without hashing/aliasing content.
+    pub obj_num: u32,
     pub name: Vec<u8>,
     /// Decoded content-stream bytes (operators in XObject space).
     pub content: Vec<u8>,
@@ -267,7 +270,10 @@ pub fn images_from_res(store: &Store, res: &Val) -> Result<Vec<ImageX>> {
             .get(b"Interpolate")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if simple_stream {
+        // Keep huge plain images (> 512x512) streamed from disk (RSS-safe for
+        // gigapixel); pre-decode small ones so rotated/alpha/blend/smask images
+        // (e.g. rotated icons/stamps) render natively instead of falling back.
+        if simple_stream && (px_count > 262_144 || smooth) {
             let (Some(len), Some(Entry::Norm { .. })) = (len, store.xref.get(num)) else {
                 continue;
             };
@@ -558,6 +564,7 @@ fn xobjects_from_res_inner(
             _ => FormResources::default(),
         };
         out.push(XObject {
+            obj_num: val.as_ref().map(|(n, _)| n).unwrap_or(0),
             name: name.as_ref().to_vec(),
             content,
             bbox,
@@ -634,6 +641,7 @@ pub(crate) fn resolve_form_at(store: &Store, obj: u32, depth: usize) -> Result<O
         None => FormResources::default(),
     };
     Ok(Some(XObject {
+        obj_num: obj,
         name: Vec::new(),
         content,
         bbox,

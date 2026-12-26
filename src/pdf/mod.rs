@@ -393,6 +393,7 @@ impl PdfDoc {
         .with_images(bundle.images)
         .with_fonts(bundle.fonts)
         .with_patterns(bundle.patterns)
+        .with_oc_props(bundle.oc_props)
         .with_image_path(self.source.clone())
         .run(&bundle.content)
         {

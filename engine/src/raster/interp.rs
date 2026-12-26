@@ -12,8 +12,8 @@
 
 use super::func::{cached_level, Func4};
 use super::{
-    render_region, render_region_bbox, row_bands, row_bands2, FillRule, Point, RasterScratch,
-    SubPath,
+    intersect_clip_spans, render_region_bbox, row_bands, row_bands2, zero_clip_slice,
+    ClipPendingFill, FillRule, Point, RasterScratch, SubPath,
 };
 use crate::error::{Error, Result};
 use crate::gstate::{ExtGState, BM_NORMAL};
@@ -393,7 +393,22 @@ const Q_DEPTH_CAP: usize = 4096;
 /// cap `Do` errors so the caller falls back to MuPDF.
 const XOBJ_DEPTH_CAP: usize = 32;
 
-type FormCache = std::collections::HashMap<(usize, usize, [u64; 4]), (Vec<u8>, Vec<u8>)>;
+struct CachedForm {
+    w: u32,
+    h: u32,
+    scale: f64,
+    bbox: [f64; 4],
+    rgb: Vec<u8>,
+    alpha: Vec<u8>,
+}
+
+enum FormCacheEntry {
+    Seen,
+    Ready(CachedForm),
+}
+
+type FormCache = std::collections::HashMap<u32, FormCacheEntry>;
+const MAX_FORM_CACHE_BYTES: usize = 64 * 1024 * 1024;
 type FontList = Arc<Vec<(Vec<u8>, Arc<crate::font::Font>)>>;
 
 pub struct Interp {
@@ -413,6 +428,14 @@ pub struct Interp {
     clip_bbox: Option<(f64, f64, f64, f64)>,
     /// (mask, bbox) snapshots saved by `q`, restored by `Q`.
     clip_stack: Vec<ClipSnapshot>,
+    /// Deferred opaque solid fill covering every `clip_mask == 255` pixel.
+    /// Pixels with `0 < clip_mask < 255` are always painted immediately (via
+    /// `clip_aa_pixels`), so this stays bit-exact with immediate painting.
+    pending_fill: Option<[u8; 3]>,
+    /// Unique indices of pixels with `0 < clip_mask < 255` (may contain stale
+    /// zeros pruned lazily on fill). Valid only while `clip_aa_valid` is true.
+    clip_aa_pixels: Vec<u32>,
+    clip_aa_valid: bool,
     /// Current subpath being built (user space).
     path: Vec<Point>,
     /// Completed subpaths of the current path.
@@ -422,8 +445,9 @@ pub struct Interp {
     /// Reusable rasterizer scratch buffer (avoids `width * height` allocs per paint).
     scratch: RasterScratch,
     /// Cache for isolated Form XObjects (`fractal` repeated groups), keyed by
-    /// `(content ptr, content len, linear CTM bits)`.
+    /// indirect PDF object number (reused across nested `Do` calls).
     form_cache: FormCache,
+    form_cache_bytes: usize,
     /// The page's resolved shadings (owned; `sh` looks them up by name).
     shadings: Vec<Shading>,
     /// The page's resolved Form XObjects. Shared via `Arc` so nested `Do`
@@ -440,6 +464,12 @@ pub struct Interp {
     fonts: Arc<Vec<(Vec<u8>, Arc<crate::font::Font>)>>,
     /// The page's resolved tiling patterns (`scn`/`SCN` looks them up by name).
     patterns: Arc<Vec<(Vec<u8>, Pattern)>>,
+    /// Optional-content `/Resources/Properties` visibility table (`BDC /OC`).
+    oc_props: Arc<Vec<(Vec<u8>, Option<bool>)>>,
+    /// Marked-content nesting stack (`Some(vis)` for `/OC`, `None` otherwise).
+    mc_stack: Vec<Option<bool>>,
+    /// Count of active hidden `/OC` marked-content scopes (0 = visible).
+    oc_hidden_depth: usize,
     /// Current Form-XObject `Do` recursion depth (capped, see `XOBJ_DEPTH_CAP`).
     xobj_depth: usize,
     /// First hard failure (unsupported shading): `run` propagates it so the
@@ -458,11 +488,15 @@ impl Interp {
             clip_mask: None,
             clip_bbox: None,
             clip_stack: Vec::new(),
+            pending_fill: None,
+            clip_aa_pixels: Vec::new(),
+            clip_aa_valid: false,
             path: Vec::new(),
             subs: Vec::new(),
             pending_clip: None,
             scratch: RasterScratch::default(),
             form_cache: std::collections::HashMap::new(),
+            form_cache_bytes: 0,
             shadings: Vec::new(),
             xobjects: Arc::new(Vec::new()),
             images: Arc::new(Vec::new()),
@@ -470,6 +504,9 @@ impl Interp {
             gstates: Vec::new(),
             fonts: Arc::new(Vec::new()),
             patterns: Arc::new(Vec::new()),
+            oc_props: Arc::new(Vec::new()),
+            mc_stack: Vec::new(),
+            oc_hidden_depth: 0,
             xobj_depth: 0,
             err: None,
         }
@@ -530,11 +567,36 @@ impl Interp {
         self
     }
 
-    /// Interpret a content stream into an RGB image. Tolerant: unknown or
-    /// malformed operators are skipped.
+    /// Attach resolved optional-content `/Properties` visibility entries.
+    pub fn with_oc_props(mut self, oc_props: Vec<(Vec<u8>, Option<bool>)>) -> Self {
+        self.oc_props = Arc::new(oc_props);
+        self
+    }
+
+    /// Interpret a content stream into an RGB image. Per ISO 32000-1 §11.4.7,
+    /// the page is an isolated transparency group starting transparent and
+    /// flattened onto opaque white paper at the end (so non-Normal blends such
+    /// as `/Difference` over unpainted pixels yield the source color unchanged).
     pub fn run(&mut self, content: &[u8]) -> Result<Rgb> {
-        let mut out = Rgb::new(self.width, self.height);
-        self.run_into(content, &mut out, None)?;
+        let mut out = Rgb::black(self.width, self.height);
+        let n = (self.width as usize).saturating_mul(self.height as usize);
+        let mut page_alpha = vec![0u8; n];
+        self.run_into(content, &mut out, Some(&mut page_alpha))?;
+        for (px, &a) in out
+            .data
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(page_alpha.iter())
+        {
+            if a == 255 {
+                continue;
+            }
+            let inv = 255 - a;
+            px[0] = px[0].saturating_add(inv);
+            px[1] = px[1].saturating_add(inv);
+            px[2] = px[2].saturating_add(inv);
+        }
         Ok(out)
     }
 
@@ -558,6 +620,7 @@ impl Interp {
                 other => args.push(other),
             }
         }
+        self.flush_pending_fill(out, ga);
         match self.err.take() {
             Some(e) => Err(e),
             None => Ok(()),
@@ -579,7 +642,60 @@ impl Interp {
         Some(out)
     }
 
-    fn dispatch(&mut self, op: &[u8], args: &[Val], out: &mut Rgb, ga: Option<&mut [u8]>) {
+    fn dispatch(&mut self, op: &[u8], args: &[Val], out: &mut Rgb, mut ga: Option<&mut [u8]>) {
+        if self.pending_fill.is_some()
+            && !matches!(
+                op,
+                b"m" | b"l"
+                    | b"c"
+                    | b"v"
+                    | b"y"
+                    | b"h"
+                    | b"re"
+                    | b"W"
+                    | b"W*"
+                    | b"n"
+                    | b"f"
+                    | b"F"
+                    | b"f*"
+                    | b"rg"
+                    | b"g"
+                    | b"k"
+                    | b"cs"
+                    | b"sc"
+                    | b"scn"
+                    | b"RG"
+                    | b"G"
+                    | b"K"
+                    | b"CS"
+                    | b"SC"
+                    | b"SCN"
+                    | b"ri"
+                    | b"i"
+                    | b"q"
+                    | b"Q"
+                    | b"BMC"
+                    | b"BDC"
+                    | b"EMC"
+                    | b"cm"
+                    | b"w"
+                    | b"J"
+                    | b"j"
+                    | b"M"
+                    | b"d"
+                    | b"BT"
+                    | b"ET"
+                    | b"Tf"
+                    | b"Tc"
+                    | b"Tw"
+                    | b"Tz"
+                    | b"TL"
+                    | b"Tr"
+                    | b"Ts"
+            )
+        {
+            self.flush_pending_fill(out, ga.as_deref_mut());
+        }
         match op {
             b"m" => {
                 if let (Some(x), Some(y)) = (self.num(args, 0), self.num(args, 1)) {
@@ -656,7 +772,7 @@ impl Interp {
                 self.flush_sub();
                 if let Some(rule) = self.pending_clip.take() {
                     let device = self.device_subs();
-                    self.push_clip(&device, rule);
+                    self.push_clip(&device, rule, out, ga);
                 }
                 self.path.clear();
                 self.subs.clear();
@@ -697,6 +813,16 @@ impl Interp {
                     self.gs = gs;
                 }
                 if let Some((mask, bbox)) = self.clip_stack.pop() {
+                    let same = match (&self.clip_mask, &mask) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        _ => false,
+                    };
+                    if !same {
+                        self.flush_pending_fill(out, ga);
+                        self.clip_aa_valid = false;
+                        self.clip_aa_pixels.clear();
+                    }
                     self.clip_mask = mask;
                     self.clip_bbox = bbox;
                 }
@@ -914,12 +1040,33 @@ impl Interp {
                     self.gs.fill = color;
                 }
             }
-            // Inline images and optional-content marked sequences fall back cleanly
-            // to MuPDF (`ocmd` / `capa_texto` / inline images).
+            // Inline images fall back cleanly to MuPDF.
             b"BI" | b"ID" | b"EI" => self.unsupported(op),
+            b"BMC" => self.mc_stack.push(None),
             b"BDC" => {
                 if matches!(args.first(), Some(Val::Name(n)) if n.as_ref() == b"OC") {
-                    self.unsupported(b"BDC");
+                    match args.get(1) {
+                        Some(Val::Name(pname)) => {
+                            let pname: &[u8] = pname;
+                            match self.oc_props.iter().find(|(n, _)| n.as_slice() == pname) {
+                                Some((_, Some(vis))) => {
+                                    if !*vis {
+                                        self.oc_hidden_depth += 1;
+                                    }
+                                    self.mc_stack.push(Some(*vis));
+                                }
+                                _ => self.unsupported(b"BDC"),
+                            }
+                        }
+                        _ => self.unsupported(b"BDC"),
+                    }
+                } else {
+                    self.mc_stack.push(None);
+                }
+            }
+            b"EMC" => {
+                if let Some(Some(false)) = self.mc_stack.pop() {
+                    self.oc_hidden_depth = self.oc_hidden_depth.saturating_sub(1);
                 }
             }
             // Text (ISO 32000-1 §9.4). Render mode other than fill (0) falls
@@ -1091,11 +1238,15 @@ impl Interp {
             clip_mask: None,
             clip_bbox: Some((bx0, by0, bx1, by1)),
             clip_stack: Vec::new(),
+            pending_fill: None,
+            clip_aa_pixels: Vec::new(),
+            clip_aa_valid: false,
             path: Vec::new(),
             subs: Vec::new(),
             pending_clip: None,
             scratch: RasterScratch::default(),
             form_cache: std::collections::HashMap::new(),
+            form_cache_bytes: 0,
             shadings: xo.shadings.clone(),
             xobjects: Arc::new(xo.xobjects.clone()),
             images: Arc::new(xo.images.clone()),
@@ -1103,6 +1254,9 @@ impl Interp {
             gstates: xo.gstates.clone(),
             fonts: Arc::new(fonts),
             patterns: Arc::new(xo.patterns.clone()),
+            oc_props: Arc::new(Vec::new()),
+            mc_stack: Vec::new(),
+            oc_hidden_depth: 0,
             xobj_depth: 0,
             err: None,
         };
@@ -1137,6 +1291,9 @@ impl Interp {
 
     #[allow(clippy::too_many_arguments)]
     fn op_do(&mut self, args: &[Val], out: &mut Rgb, ga: Option<&mut [u8]>) {
+        if self.oc_hidden_depth > 0 {
+            return;
+        }
         let Some(Val::Name(name)) = args.first() else {
             self.unsupported(b"Do");
             return;
@@ -1198,115 +1355,211 @@ impl Interp {
         );
         let xo_patterns = Arc::new(xo.patterns.clone());
         if xo.isolated {
-            // Check per-render isolated Form cache when unclipped by arbitrary shape
-            // (identical linear CTM & translation shifts can only be cached when
-            // translation matches too; cache key includes quantized tx/ty when full-page
-            // or full CTM bits when identical).
-            let key = (
-                xo.content.as_ptr() as usize,
-                xo.content.len(),
-                [
-                    ctm.0[0].to_bits(),
-                    ctm.0[1].to_bits(),
-                    ctm.0[2].to_bits(),
-                    ctm.0[3].to_bits(),
-                ],
-            );
-            let cacheable = self.clip_mask.is_none()
-                && ctm.0[4] == 0.0
-                && ctm.0[5] == 0.0
-                && self.form_cache.len() < 128;
-            let (gdata, galpha) = if cacheable {
-                if let Some(cached) = self.form_cache.get(&key) {
-                    cached.clone()
-                } else {
-                    let n = (self.width as usize) * (self.height as usize);
-                    let mut gbuf = Rgb::black(self.width, self.height);
-                    let mut galpha = vec![0u8; n];
-                    let mut nested = Interp {
-                        width: self.width,
-                        height: self.height,
-                        gs: GState {
-                            ctm,
-                            ..GState::default()
-                        },
-                        base_ctm: self.base_ctm,
-                        stack: Vec::new(),
-                        clip_mask: None,
-                        clip_bbox: Some(form_clip_bbox),
-                        clip_stack: Vec::new(),
-                        path: Vec::new(),
-                        subs: Vec::new(),
-                        pending_clip: None,
-                        scratch: RasterScratch::default(),
-                        form_cache: std::collections::HashMap::new(),
-                        shadings: xo.shadings.clone(),
-                        xobjects: Arc::new(xo.xobjects.clone()),
-                        images: Arc::new(xo.images.clone()),
-                        image_path: self.image_path.clone(),
-                        gstates: xo.gstates.clone(),
-                        fonts: xo_fonts.clone(),
-                        patterns: xo_patterns.clone(),
-                        xobj_depth: self.xobj_depth + 1,
-                        err: None,
-                    };
-                    if let Err(e) = nested.run_into(&xo.content, &mut gbuf, Some(&mut galpha)) {
-                        if self.err.is_none() {
-                            self.err = Some(e);
-                        }
-                        return;
-                    }
-                    self.form_cache
-                        .insert(key, (gbuf.data.clone(), galpha.clone()));
-                    (gbuf.data, galpha)
-                }
-            } else {
-                let n = (self.width as usize) * (self.height as usize);
-                let mut gbuf = Rgb::black(self.width, self.height);
-                let mut galpha = vec![0u8; n];
-                let mut nested = Interp {
-                    width: self.width,
-                    height: self.height,
-                    gs: GState {
-                        ctm,
-                        ..GState::default()
-                    },
-                    base_ctm: self.base_ctm,
-                    stack: Vec::new(),
-                    clip_mask: self.clip_mask.clone(),
-                    clip_bbox: Some(form_clip_bbox),
-                    clip_stack: Vec::new(),
-                    path: Vec::new(),
-                    subs: Vec::new(),
-                    pending_clip: None,
-                    scratch: RasterScratch::default(),
-                    form_cache: std::collections::HashMap::new(),
-                    shadings: xo.shadings.clone(),
-                    xobjects: Arc::new(xo.xobjects.clone()),
-                    images: Arc::new(xo.images.clone()),
-                    image_path: self.image_path.clone(),
-                    gstates: xo.gstates.clone(),
-                    fonts: xo_fonts,
-                    patterns: xo_patterns,
-                    xobj_depth: self.xobj_depth + 1,
-                    err: None,
-                };
-                if let Err(e) = nested.run_into(&xo.content, &mut gbuf, Some(&mut galpha)) {
-                    if self.err.is_none() {
-                        self.err = Some(e);
-                    }
-                    return;
-                }
-                (gbuf.data, galpha)
-            };
             let blend = self.gs.blend;
             let separable = crate::gstate::blend_separable(blend);
             let ca = self.gs.fill_alpha;
             let smask = self.gs.smask.as_deref();
+            let clip_mask = self.clip_mask.as_deref();
             let w = self.width as usize;
             let sw = 3 * w;
+
+            // Canonical affine-equivariant cache for repeated isolated Forms:
+            // first visit renders directly and records `Seen`; second visit
+            // builds a canonical bbox bitmap (shared across nested `Do` calls)
+            // and resamples/composites it for every subsequent transform.
+            let [bx0, by0, bx1, by1] = xo.bbox;
+            let bw_u = bx1 - bx0;
+            let bh_u = by1 - by0;
+            let lin_scale = ctm.0[0].hypot(ctm.0[1]).max(ctm.0[2].hypot(ctm.0[3]));
+            let can_cache = xo.obj_num != 0
+                && bw_u.is_finite()
+                && bh_u.is_finite()
+                && bw_u > 0.0
+                && bh_u > 0.0
+                && lin_scale.is_finite()
+                && lin_scale > 0.0;
+
+            if can_cache {
+                let mut hit = false;
+                if let Some(FormCacheEntry::Ready(cf)) = self.form_cache.get(&xo.obj_num) {
+                    let at_cap = cf.w >= 1024 || cf.h >= 1024;
+                    if at_cap || lin_scale <= cf.scale * 1.25 + 1e-6 {
+                        if let Some(inv) = invert_ctm(ctm) {
+                            composite_cached_form(
+                                out,
+                                ga,
+                                cf,
+                                inv,
+                                form_clip_bbox,
+                                w,
+                                sw,
+                                clip_mask,
+                                smask,
+                                ca,
+                                blend,
+                                separable,
+                            );
+                        }
+                        return;
+                    }
+                    // Requested at a meaningfully higher scale than cached: rebuild below.
+                    hit = true;
+                }
+                let seen_before =
+                    hit || matches!(self.form_cache.get(&xo.obj_num), Some(FormCacheEntry::Seen));
+                if seen_before {
+                    let cw = (bw_u * lin_scale).ceil().clamp(1.0, 1024.0) as u32;
+                    let ch = (bh_u * lin_scale).ceil().clamp(1.0, 1024.0) as u32;
+                    let entry_bytes = (cw as usize) * (ch as usize) * 4;
+                    if entry_bytes <= MAX_FORM_CACHE_BYTES
+                        && self.form_cache_bytes + entry_bytes <= MAX_FORM_CACHE_BYTES
+                    {
+                        let sx = cw as f64 / bw_u;
+                        let sy = ch as f64 / bh_u;
+                        let canon_ctm = Ctm([sx, 0.0, 0.0, sy, -bx0 * sx, -by0 * sy]);
+                        let mut gbuf = Rgb::black(cw, ch);
+                        let mut galpha = vec![0u8; (cw as usize) * (ch as usize)];
+                        let taken_cache = std::mem::take(&mut self.form_cache);
+                        let taken_bytes = self.form_cache_bytes;
+                        let mut nested = Interp {
+                            width: cw,
+                            height: ch,
+                            gs: GState {
+                                ctm: canon_ctm,
+                                ..GState::default()
+                            },
+                            base_ctm: canon_ctm,
+                            stack: Vec::new(),
+                            clip_mask: None,
+                            clip_bbox: Some((0.0, 0.0, cw as f64, ch as f64)),
+                            clip_stack: Vec::new(),
+                            pending_fill: None,
+                            clip_aa_pixels: Vec::new(),
+                            clip_aa_valid: false,
+                            path: Vec::new(),
+                            subs: Vec::new(),
+                            pending_clip: None,
+                            scratch: RasterScratch::default(),
+                            form_cache: taken_cache,
+                            form_cache_bytes: taken_bytes,
+                            shadings: xo.shadings.clone(),
+                            xobjects: Arc::new(xo.xobjects.clone()),
+                            images: Arc::new(xo.images.clone()),
+                            image_path: self.image_path.clone(),
+                            gstates: xo.gstates.clone(),
+                            fonts: xo_fonts.clone(),
+                            patterns: xo_patterns.clone(),
+                            oc_props: Arc::new(Vec::new()),
+                            mc_stack: Vec::new(),
+                            oc_hidden_depth: 0,
+                            xobj_depth: self.xobj_depth + 1,
+                            err: None,
+                        };
+                        let res = nested.run_into(&xo.content, &mut gbuf, Some(&mut galpha));
+                        self.form_cache = nested.form_cache;
+                        self.form_cache_bytes = nested.form_cache_bytes;
+                        if let Err(e) = res {
+                            if self.err.is_none() {
+                                self.err = Some(e);
+                            }
+                            return;
+                        }
+                        let cf = CachedForm {
+                            w: cw,
+                            h: ch,
+                            scale: sx.max(sy),
+                            bbox: xo.bbox,
+                            rgb: gbuf.data,
+                            alpha: galpha,
+                        };
+                        if let Some(inv) = invert_ctm(ctm) {
+                            composite_cached_form(
+                                out,
+                                ga,
+                                &cf,
+                                inv,
+                                form_clip_bbox,
+                                w,
+                                sw,
+                                self.clip_mask.as_deref(),
+                                self.gs.smask.as_deref(),
+                                ca,
+                                blend,
+                                separable,
+                            );
+                        }
+                        if self.form_cache_bytes + entry_bytes <= MAX_FORM_CACHE_BYTES {
+                            let old_bytes = match self
+                                .form_cache
+                                .insert(xo.obj_num, FormCacheEntry::Ready(cf))
+                            {
+                                Some(FormCacheEntry::Ready(old)) => {
+                                    (old.w as usize) * (old.h as usize) * 4
+                                }
+                                _ => 0,
+                            };
+                            self.form_cache_bytes =
+                                self.form_cache_bytes.saturating_sub(old_bytes) + entry_bytes;
+                        }
+                        return;
+                    }
+                } else {
+                    self.form_cache.insert(xo.obj_num, FormCacheEntry::Seen);
+                }
+            }
+
+            let n = (self.width as usize) * (self.height as usize);
+            let mut gbuf = Rgb::black(self.width, self.height);
+            let mut galpha = vec![0u8; n];
+            let taken_cache = std::mem::take(&mut self.form_cache);
+            let taken_bytes = self.form_cache_bytes;
+            let mut nested = Interp {
+                width: self.width,
+                height: self.height,
+                gs: GState {
+                    ctm,
+                    ..GState::default()
+                },
+                base_ctm: self.base_ctm,
+                stack: Vec::new(),
+                clip_mask: self.clip_mask.clone(),
+                clip_bbox: Some(form_clip_bbox),
+                clip_stack: Vec::new(),
+                pending_fill: None,
+                clip_aa_pixels: Vec::new(),
+                clip_aa_valid: false,
+                path: Vec::new(),
+                subs: Vec::new(),
+                pending_clip: None,
+                scratch: RasterScratch::default(),
+                form_cache: taken_cache,
+                form_cache_bytes: taken_bytes,
+                shadings: xo.shadings.clone(),
+                xobjects: Arc::new(xo.xobjects.clone()),
+                images: Arc::new(xo.images.clone()),
+                image_path: self.image_path.clone(),
+                gstates: xo.gstates.clone(),
+                fonts: xo_fonts,
+                patterns: xo_patterns,
+                oc_props: Arc::new(Vec::new()),
+                mc_stack: Vec::new(),
+                oc_hidden_depth: 0,
+                xobj_depth: self.xobj_depth + 1,
+                err: None,
+            };
+            let res = nested.run_into(&xo.content, &mut gbuf, Some(&mut galpha));
+            self.form_cache = nested.form_cache;
+            self.form_cache_bytes = nested.form_cache_bytes;
+            if let Err(e) = res {
+                if self.err.is_none() {
+                    self.err = Some(e);
+                }
+                return;
+            }
+            let (gdata, galpha) = (gbuf.data, galpha);
             let y0 = (form_clip_bbox.1 as usize).min(self.height as usize);
             let y1 = (form_clip_bbox.3 as usize).min(self.height as usize);
+            let smask = self.gs.smask.as_deref();
             if let Some(ga) = ga {
                 row_bands2(
                     &mut out.data,
@@ -1347,6 +1600,8 @@ impl Interp {
             return;
         }
         // Pass-through Form: clip to /BBox and use Form's own resources.
+        let taken_cache = std::mem::take(&mut self.form_cache);
+        let taken_bytes = self.form_cache_bytes;
         let mut nested = Interp {
             width: self.width,
             height: self.height,
@@ -1359,11 +1614,15 @@ impl Interp {
             clip_mask: self.clip_mask.clone(),
             clip_bbox: Some(form_clip_bbox),
             clip_stack: Vec::new(),
+            pending_fill: None,
+            clip_aa_pixels: Vec::new(),
+            clip_aa_valid: false,
             path: Vec::new(),
             subs: Vec::new(),
             pending_clip: None,
             scratch: RasterScratch::default(),
-            form_cache: std::collections::HashMap::new(),
+            form_cache: taken_cache,
+            form_cache_bytes: taken_bytes,
             shadings: xo.shadings.clone(),
             xobjects: Arc::new(xo.xobjects.clone()),
             images: Arc::new(xo.images.clone()),
@@ -1371,10 +1630,16 @@ impl Interp {
             gstates: xo.gstates.clone(),
             fonts: xo_fonts,
             patterns: xo_patterns,
+            oc_props: Arc::new(Vec::new()),
+            mc_stack: Vec::new(),
+            oc_hidden_depth: 0,
             xobj_depth: self.xobj_depth + 1,
             err: None,
         };
-        if let Err(e) = nested.run_into(&xo.content, out, ga) {
+        let res = nested.run_into(&xo.content, out, ga);
+        self.form_cache = nested.form_cache;
+        self.form_cache_bytes = nested.form_cache_bytes;
+        if let Err(e) = res {
             if self.err.is_none() {
                 self.err = Some(e);
             }
@@ -1472,12 +1737,6 @@ impl Interp {
                     );
                 }
             }
-            return Ok(());
-        }
-        // Images inside an isolated group are not implemented: refuse
-        // honestly (fallback) rather than paint ungrouped pixels.
-        if ga.is_some() {
-            self.unsupported(b"Do");
             return Ok(());
         }
         let [a, b, c, d, e, f] = self.gs.ctm.0;
@@ -1693,23 +1952,32 @@ impl Interp {
                     }
                 }
             }
-            let base = ((dy0 + oy) * w_page + dx0) * 3;
+            let row_px = (dy0 + oy) * w_page + dx0;
+            let base = row_px * 3;
             match clip {
-                None => out.data[base..base + tw * 3].copy_from_slice(&rowbuf),
+                None => {
+                    out.data[base..base + tw * 3].copy_from_slice(&rowbuf);
+                    if let Some(g) = ga.as_deref_mut() {
+                        g[row_px..row_px + tw].fill(255);
+                    }
+                }
                 Some(m) => {
                     for ox in 0..tw {
-                        let cov = m[(dy0 + oy) * w_page + dx0 + ox] as u32;
+                        let cov = m[row_px + ox] as u32;
                         if cov == 0 {
                             continue;
                         }
-                        for ch in 0..3 {
-                            let i = base + ox * 3 + ch;
-                            let dst = out.data[i] as u32;
-                            out.data[i] = ((dst * (255 - cov)
-                                + rowbuf[ox * 3 + ch] as u32 * cov
-                                + 127)
-                                / 255) as u8;
-                        }
+                        let src = [rowbuf[ox * 3], rowbuf[ox * 3 + 1], rowbuf[ox * 3 + 2]];
+                        composite_px(
+                            &mut out.data,
+                            base + ox * 3,
+                            ga.as_deref_mut(),
+                            row_px + ox,
+                            src,
+                            cov,
+                            BM_NORMAL,
+                            true,
+                        );
                     }
                 }
             }
@@ -1721,6 +1989,9 @@ impl Interp {
     /// (each pixel's function evaluation is independent); the clip mask ANDs
     /// like every other paint. Unsupported shadings set `err` (MuPDF fallback).
     fn op_sh(&mut self, args: &[Val], out: &mut Rgb, ga: Option<&mut [u8]>) {
+        if self.oc_hidden_depth > 0 {
+            return;
+        }
         let Some(Val::Name(name)) = args.first() else {
             self.err = Some(Error("sh: missing shading name".into()));
             return;
@@ -1801,18 +2072,76 @@ impl Interp {
         let separable = crate::gstate::blend_separable(blend);
         let mut aborted = std::sync::atomic::AtomicBool::new(false);
         if let Some(ga) = ga {
-            row_bands2(
-                &mut out.data,
-                ga,
-                y0,
-                y1,
-                sw,
-                w,
-                &(|row0, band, aband| {
+            if func.simd_safe() && !func.has_feistel() {
+                use rayon::prelude::*;
+                out.data[y0 * sw..y1 * sw]
+                    .par_chunks_mut(sw)
+                    .zip(ga[y0 * w..y1 * w].par_chunks_mut(w))
+                    .enumerate()
+                    .for_each(|(i, (band, aband))| {
+                        sh1_band(
+                            y0 + i,
+                            band,
+                            Some(aband),
+                            w,
+                            sw,
+                            x0,
+                            x1,
+                            inv,
+                            func,
+                            &domain,
+                            extend,
+                            comps,
+                            mask,
+                            smask,
+                            alpha,
+                            blend,
+                            separable,
+                            &aborted,
+                        )
+                    });
+            } else {
+                row_bands2(
+                    &mut out.data,
+                    ga,
+                    y0,
+                    y1,
+                    sw,
+                    w,
+                    &(|row0, band, aband| {
+                        sh1_band(
+                            row0,
+                            band,
+                            Some(aband),
+                            w,
+                            sw,
+                            x0,
+                            x1,
+                            inv,
+                            func,
+                            &domain,
+                            extend,
+                            comps,
+                            mask,
+                            smask,
+                            alpha,
+                            blend,
+                            separable,
+                            &aborted,
+                        )
+                    }),
+                );
+            }
+        } else if func.simd_safe() && !func.has_feistel() {
+            use rayon::prelude::*;
+            out.data[y0 * sw..y1 * sw]
+                .par_chunks_mut(sw)
+                .enumerate()
+                .for_each(|(i, band)| {
                     sh1_band(
-                        row0,
+                        y0 + i,
                         band,
-                        Some(aband),
+                        None,
                         w,
                         sw,
                         x0,
@@ -1829,8 +2158,7 @@ impl Interp {
                         separable,
                         &aborted,
                     )
-                }),
-            );
+                });
         } else {
             row_bands(
                 &mut out.data,
@@ -1855,13 +2183,6 @@ impl Interp {
     /// projection parameter, and composite under the clip. Same device-region
     /// / clip machinery as type 1, but the color is a cheap closed form.
     fn op_sh_axial(&mut self, sh: &Shading, out: &mut Rgb, ga: Option<&mut [u8]>) {
-        // Isolated-group painting is not implemented for type 2/3/5 shadings
-        // (only the type-1 path carries the group-alpha band): refuse honestly
-        // so the caller falls back instead of painting ungrouped pixels.
-        if ga.is_some() {
-            self.err = Some(Error("sh: isolated-group axial shading".into()));
-            return;
-        }
         let Some(func) = sh.func.as_ref() else {
             self.err = Some(Error("sh: axial shading missing function".into()));
             return;
@@ -1921,82 +2242,90 @@ impl Interp {
         let alpha = self.gs.fill_alpha;
         let blend = self.gs.blend;
         let separable = crate::gstate::blend_separable(blend);
-        row_bands(
-            &mut out.data,
-            py0,
-            py1,
-            sw,
-            &(|row0, band| {
-                let rows = band.len() / sw;
-                for r in 0..rows {
-                    let y = (row0 + r) as f64;
-                    let b_rgb = r * sw;
-                    for x in px0..px1 {
-                        let cx = x as f64 + 0.5;
-                        let cy = y + 0.5;
-                        // Device -> shading space.
-                        let sx = ia * cx + ic * cy + ie;
-                        let sy = ib * cx + id * cy + iff;
-                        // Project onto the axis -> x' (0 at the start, 1 at
-                        // the end). A degenerate axis projects to 0.
-                        let x_prime = if denom > 0.0 {
-                            ((sx - ax0) * dx + (sy - ay0) * dy) / denom
-                        } else {
-                            0.0
-                        };
-                        // x' -> function input via /Domain; outside [0, 1] the
-                        // colour is flat at the extended end, or skipped.
-                        let t = if x_prime < 0.0 {
-                            if !extend[0] {
-                                continue;
-                            }
-                            t0
-                        } else if x_prime > 1.0 {
-                            if !extend[1] {
-                                continue;
-                            }
-                            t1
-                        } else {
-                            t0 + (t1 - t0) * x_prime
-                        };
-                        let Some(vals) = func.eval_1d(t, comps) else {
-                            continue;
-                        };
-                        let rgb = Color {
-                            cs: match comps {
-                                1 => 0,
-                                3 => 1,
-                                _ => 2,
-                            },
-                            v: vals,
-                        }
-                        .rgb();
-                        let ci = shade_cov(
-                            match mask {
-                                Some(mm) => mm[(row0 + r) * w + x],
-                                None => 255,
-                            } as u32,
-                            smask,
-                            (row0 + r) * w + x,
-                            alpha,
-                        );
-                        if ci == 0 {
+        let paint_band = |row0: usize, band: &mut [u8], mut aband: Option<&mut [u8]>| {
+            let rows = band.len() / sw;
+            for r in 0..rows {
+                let y = (row0 + r) as f64;
+                let b_rgb = r * sw;
+                for x in px0..px1 {
+                    let cx = x as f64 + 0.5;
+                    let cy = y + 0.5;
+                    let sx = ia * cx + ic * cy + ie;
+                    let sy = ib * cx + id * cy + iff;
+                    let x_prime = if denom > 0.0 {
+                        ((sx - ax0) * dx + (sy - ay0) * dy) / denom
+                    } else {
+                        0.0
+                    };
+                    let t = if x_prime < 0.0 {
+                        if !extend[0] {
                             continue;
                         }
-                        composite_px(
-                            band,
-                            b_rgb + x * 3,
-                            None,
-                            (row0 + r) * w + x,
-                            rgb,
-                            ci,
-                            blend,
-                            separable,
-                        );
+                        t0
+                    } else if x_prime > 1.0 {
+                        if !extend[1] {
+                            continue;
+                        }
+                        t1
+                    } else {
+                        t0 + (t1 - t0) * x_prime
+                    };
+                    let Some(vals) = func.eval_1d(t, comps) else {
+                        continue;
+                    };
+                    let rgb = Color {
+                        cs: match comps {
+                            1 => 0,
+                            3 => 1,
+                            _ => 2,
+                        },
+                        v: vals,
                     }
+                    .rgb();
+                    let ci = shade_cov(
+                        match mask {
+                            Some(mm) => mm[(row0 + r) * w + x],
+                            None => 255,
+                        } as u32,
+                        smask,
+                        (row0 + r) * w + x,
+                        alpha,
+                    );
+                    if ci == 0 {
+                        continue;
+                    }
+                    composite_px(
+                        band,
+                        b_rgb + x * 3,
+                        aband.as_deref_mut(),
+                        r * w + x,
+                        rgb,
+                        ci,
+                        blend,
+                        separable,
+                    );
                 }
-            }),
-        );
+            }
+        };
+        if let Some(ga) = ga {
+            row_bands2(
+                &mut out.data,
+                ga,
+                py0,
+                py1,
+                sw,
+                w,
+                &(|row0, band, aband| paint_band(row0, band, Some(aband))),
+            );
+        } else {
+            row_bands(
+                &mut out.data,
+                py0,
+                py1,
+                sw,
+                &(|row0, band| paint_band(row0, band, None)),
+            );
+        }
     }
 
     /// `sh` type 5 (lattice mesh): rasterise the triangles with coverage
@@ -2052,9 +2381,9 @@ impl Interp {
         let separable = crate::gstate::blend_separable(blend);
         let sw = 3 * w;
         let row_pairs = n / vpr;
-        let needs_group =
-            blend != crate::gstate::BM_NORMAL || alpha < 1.0 || smask.is_some() || ga.is_some();
+        let needs_group = blend != crate::gstate::BM_NORMAL || alpha < 1.0 || smask.is_some();
         if !needs_group {
+            let mut ga = ga;
             for i in 0..row_pairs.saturating_sub(1) {
                 for j in 0..(vpr - 1) {
                     let a = i * vpr + j;
@@ -2070,7 +2399,7 @@ impl Interp {
                         c,
                         bounds,
                         out,
-                        None,
+                        ga.as_deref_mut(),
                         w,
                         mask,
                         None,
@@ -2088,7 +2417,7 @@ impl Interp {
                         c,
                         bounds,
                         out,
-                        None,
+                        ga.as_deref_mut(),
                         w,
                         mask,
                         None,
@@ -2306,13 +2635,6 @@ impl Interp {
     /// zero paints nothing (SH34). Same device-region/clip machinery as
     /// the axial path.
     fn op_sh_radial(&mut self, sh: &Shading, out: &mut Rgb, ga: Option<&mut [u8]>) {
-        // Isolated-group painting is not implemented for type 2/3/5 shadings
-        // (only the type-1 path carries the group-alpha band): refuse honestly
-        // so the caller falls back instead of painting ungrouped pixels.
-        if ga.is_some() {
-            self.err = Some(Error("sh: isolated-group radial shading".into()));
-            return;
-        }
         let Some(func) = sh.func.as_ref() else {
             self.err = Some(Error("sh: radial shading missing function".into()));
             return;
@@ -2386,101 +2708,108 @@ impl Interp {
         let alpha = self.gs.fill_alpha;
         let blend = self.gs.blend;
         let separable = crate::gstate::blend_separable(blend);
-        row_bands(
-            &mut out.data,
-            py0,
-            py1,
-            sw,
-            &(|row0, band| {
-                let rows = band.len() / sw;
-                for r in 0..rows {
-                    let y = (row0 + r) as f64;
-                    let b_rgb = r * sw;
-                    for x in px0..px1 {
-                        let cx = x as f64 + 0.5;
-                        let cy = y + 0.5;
-                        // Device -> shading space; p' relative to c0.
-                        let sx = ia * cx + ic * cy + ie;
-                        let sy = ib * cx + id * cy + iff;
-                        let qx = sx - cx0;
-                        let qy = sy - cy0;
-                        let admissible = |s: f64| {
-                            (s >= 0.0 || extend[0])
-                                && (s <= 1.0 || extend[1])
-                                && (r0 + s * dr >= 0.0)
-                        };
-                        let b = -2.0 * (qx * dx + qy * dy + r0 * dr);
-                        let c = qx * qx + qy * qy - r0 * r0;
-                        // Greatest admissible root wins (painting order).
-                        let s = if a.abs() <= 1e-12 * a_scale {
-                            // Linear (45° cone): b·s + c = 0.
-                            if b.abs() <= 1e-12 {
-                                None
-                            } else {
-                                let s = -c / b;
-                                admissible(s).then_some(s)
-                            }
+        let paint_band = |row0: usize, band: &mut [u8], mut aband: Option<&mut [u8]>| {
+            let rows = band.len() / sw;
+            for r in 0..rows {
+                let y = (row0 + r) as f64;
+                let b_rgb = r * sw;
+                for x in px0..px1 {
+                    let cx = x as f64 + 0.5;
+                    let cy = y + 0.5;
+                    let sx = ia * cx + ic * cy + ie;
+                    let sy = ib * cx + id * cy + iff;
+                    let qx = sx - cx0;
+                    let qy = sy - cy0;
+                    let admissible = |s: f64| {
+                        (s >= 0.0 || extend[0]) && (s <= 1.0 || extend[1]) && (r0 + s * dr >= 0.0)
+                    };
+                    let b = -2.0 * (qx * dx + qy * dy + r0 * dr);
+                    let c = qx * qx + qy * qy - r0 * r0;
+                    let s = if a.abs() <= 1e-12 * a_scale {
+                        if b.abs() <= 1e-12 {
+                            None
                         } else {
-                            let disc = b * b - 4.0 * a * c;
-                            if disc < 0.0 {
-                                None
+                            let s = -c / b;
+                            admissible(s).then_some(s)
+                        }
+                    } else {
+                        let disc = b * b - 4.0 * a * c;
+                        if disc < 0.0 {
+                            None
+                        } else {
+                            let root = disc.sqrt();
+                            let s1 = (-b + root) / (2.0 * a);
+                            let s2 = (-b - root) / (2.0 * a);
+                            let (hi, lo) = if s1 >= s2 { (s1, s2) } else { (s2, s1) };
+                            if admissible(hi) {
+                                Some(hi)
+                            } else if admissible(lo) {
+                                Some(lo)
                             } else {
-                                let root = disc.sqrt();
-                                let s1 = (-b + root) / (2.0 * a);
-                                let s2 = (-b - root) / (2.0 * a);
-                                let (hi, lo) = if s1 >= s2 { (s1, s2) } else { (s2, s1) };
-                                if admissible(hi) {
-                                    Some(hi)
-                                } else if admissible(lo) {
-                                    Some(lo)
-                                } else {
-                                    None
-                                }
+                                None
                             }
-                        };
-                        let Some(s) = s else {
-                            continue; // no admissible blend circle covers it
-                        };
-                        // Colour flat beyond the ends: clamp AFTER admission.
-                        let t = t0 + (t1 - t0) * s.clamp(0.0, 1.0);
-                        let Some(vals) = func.eval_1d(t, comps) else {
-                            continue;
-                        };
-                        let rgb = Color {
-                            cs: match comps {
-                                1 => 0,
-                                3 => 1,
-                                _ => 2,
-                            },
-                            v: vals,
                         }
-                        .rgb();
-                        let ci = shade_cov(
-                            match mask {
-                                Some(mm) => mm[(row0 + r) * w + x],
-                                None => 255,
-                            } as u32,
-                            smask,
-                            (row0 + r) * w + x,
-                            alpha,
-                        );
-                        if ci == 0 {
-                            continue;
-                        }
-                        composite_px(
-                            band,
-                            b_rgb + x * 3,
-                            None,
-                            (row0 + r) * w + x,
-                            rgb,
-                            ci,
-                            blend,
-                            separable,
-                        );
+                    };
+                    let Some(s) = s else {
+                        continue;
+                    };
+                    let t = t0 + (t1 - t0) * s.clamp(0.0, 1.0);
+                    let Some(vals) = func.eval_1d(t, comps) else {
+                        continue;
+                    };
+                    let rgb = Color {
+                        cs: match comps {
+                            1 => 0,
+                            3 => 1,
+                            _ => 2,
+                        },
+                        v: vals,
                     }
+                    .rgb();
+                    let ci = shade_cov(
+                        match mask {
+                            Some(mm) => mm[(row0 + r) * w + x],
+                            None => 255,
+                        } as u32,
+                        smask,
+                        (row0 + r) * w + x,
+                        alpha,
+                    );
+                    if ci == 0 {
+                        continue;
+                    }
+                    composite_px(
+                        band,
+                        b_rgb + x * 3,
+                        aband.as_deref_mut(),
+                        r * w + x,
+                        rgb,
+                        ci,
+                        blend,
+                        separable,
+                    );
                 }
-            }),
-        );
+            }
+        };
+        if let Some(ga) = ga {
+            row_bands2(
+                &mut out.data,
+                ga,
+                py0,
+                py1,
+                sw,
+                w,
+                &(|row0, band, aband| paint_band(row0, band, Some(aband))),
+            );
+        } else {
+            row_bands(
+                &mut out.data,
+                py0,
+                py1,
+                sw,
+                &(|row0, band| paint_band(row0, band, None)),
+            );
+        }
     }
 
     // ---- Text (ISO 32000-1 §9.4) ------------------------------------------
@@ -2609,6 +2938,9 @@ impl Interp {
         out: &mut Rgb,
         mut ga: Option<&mut [u8]>,
     ) {
+        if self.oc_hidden_depth > 0 {
+            return;
+        }
         let upem = font.upem();
         if upem <= 0.0 {
             return;
@@ -2839,15 +3171,51 @@ impl Interp {
         }
     }
 
+    /// Flush any deferred opaque solid fill onto pixels still at `clip_mask == 255`.
+    fn flush_pending_fill(&mut self, out: &mut Rgb, mut ga: Option<&mut [u8]>) {
+        let Some(rgb) = self.pending_fill.take() else {
+            return;
+        };
+        let Some(mask) = self.clip_mask.as_deref() else {
+            return;
+        };
+        let (bx0, by0, bx1, by1) =
+            self.clip_bbox
+                .unwrap_or((0.0, 0.0, self.width as f64, self.height as f64));
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let x0 = (bx0.floor().max(0.0) as usize).min(w);
+        let y0 = (by0.floor().max(0.0) as usize).min(h);
+        let x1 = (bx1.ceil().max(0.0) as usize).min(w);
+        let y1 = (by1.ceil().max(0.0) as usize).min(h);
+        for y in y0..y1 {
+            let row_base = y * w;
+            for x in x0..x1 {
+                let idx = row_base + x;
+                if mask[idx] == 255 {
+                    let o = idx * 3;
+                    out.data[o] = rgb[0];
+                    out.data[o + 1] = rgb[1];
+                    out.data[o + 2] = rgb[2];
+                    if let Some(g) = ga.as_deref_mut() {
+                        g[idx] = 255;
+                    }
+                }
+            }
+        }
+    }
+
     /// Intersect a new clip path into the accumulated mask (subsystem K, v1:
     /// full renders + bbox-limited intersection — cebolla's shrinking circles
     /// make later clips cheap; no clip path is ever re-rendered per paint).
-    fn push_clip(&mut self, device: &[SubPath], rule: FillRule) {
+    fn push_clip(
+        &mut self,
+        device: &[SubPath],
+        rule: FillRule,
+        out: &mut Rgb,
+        ga: Option<&mut [u8]>,
+    ) {
         let new_region = self.clip_region(device);
-        // Render the mask only inside the new clip's bbox — painting outside
-        // it is invisible, so cebolla's shrinking circles stay cheap.
-        let mask = render_region(device, self.width, self.height, rule, Some(new_region));
-        let (width, height) = (self.width, self.height);
         let region = match self.clip_bbox {
             Some(a) => (
                 a.0.max(new_region.0),
@@ -2857,12 +3225,19 @@ impl Interp {
             ),
             None => new_region,
         };
+        if region.2 <= region.0 || region.3 <= region.1 {
+            self.flush_pending_fill(out, ga);
+            self.clip_bbox = Some((0.0, 0.0, 0.0, 0.0));
+            self.clip_aa_valid = false;
+            self.clip_aa_pixels.clear();
+            return;
+        }
+        let (width, height) = (self.width, self.height);
         let old_bbox = self.clip_bbox;
         let first_clip = self.clip_mask.is_none();
         // Copy-on-write: if a `q` snapshot shares the mask, copy before
         // mutating so the saved state is untouched. Cap distinct retained
-        // clip masks (hostile `clip_hondo`: 200k nested `q W n` without `Q`)
-        // so we never balloon to gigabytes.
+        // clip masks (hostile `clip_hondo`) so we never balloon to gigabytes.
         if !first_clip
             && self
                 .clip_mask
@@ -2890,48 +3265,65 @@ impl Interp {
             let old = self.clip_mask.take().unwrap();
             self.clip_mask = Some(Arc::from(old.to_vec()));
         }
-        if first_clip {
-            // First clip: the new mask, zeroed outside its region.
-            let mut acc = mask.coverage().to_vec();
-            zero_outside(&mut acc, width, height, new_region);
+        let tight = if first_clip {
+            self.flush_pending_fill(out, ga);
+            self.clip_aa_pixels.clear();
+            self.clip_aa_valid = true;
+            let mut acc = vec![0u8; width as usize * height as usize];
+            let t = intersect_clip_spans(
+                device,
+                width,
+                height,
+                rule,
+                &mut acc,
+                region,
+                true,
+                &mut self.scratch,
+                None,
+                Some(&mut self.clip_aa_pixels),
+            );
             self.clip_mask = Some(Arc::from(acc));
+            t
         } else {
-            // Uniquely-owned accumulated mask: intersect in place.
             let acc = self
                 .clip_mask
                 .as_mut()
                 .and_then(|a| Arc::get_mut(a))
                 .expect("clip mask uniquely owned after COW");
-            // Zero the old region's pixels the new path does not cover.
+            let mut pending = self.pending_fill.map(|rgb| ClipPendingFill {
+                rgb,
+                out: out.data.as_mut_slice(),
+                ga,
+            });
             if let Some(old) = old_bbox {
-                zero_between(acc, width, old, new_region);
+                zero_between(acc, width, old, region, &mut pending);
             }
-            // AND within the intersection region.
-            let x0 = region.0 as usize;
-            let y0 = region.1 as usize;
-            let x1 = (region.2 as usize).min(width as usize);
-            let y1 = (region.3 as usize).min(height as usize);
-            let w = width as usize;
-            let cov_mask = mask.coverage();
-            row_bands(
+            let aa = if self.clip_aa_valid {
+                Some(&mut self.clip_aa_pixels)
+            } else {
+                None
+            };
+            intersect_clip_spans(
+                device,
+                width,
+                height,
+                rule,
                 acc,
-                y0,
-                y1,
-                w,
-                &(|row0, band| {
-                    let rows = band.len() / w;
-                    for r in 0..rows {
-                        let b_rel = r * w;
-                        let b_abs = (row0 + r) * w;
-                        for x in x0..x1 {
-                            band[b_rel + x] =
-                                ((band[b_rel + x] as u32 * cov_mask[b_abs + x] as u32) / 255) as u8;
-                        }
-                    }
-                }),
-            );
-        }
-        self.clip_bbox = Some(region);
+                region,
+                false,
+                &mut self.scratch,
+                pending,
+                aa,
+            )
+        };
+        self.clip_bbox = match tight {
+            Some((x0, y0, x1, y1)) => Some((x0 as f64, y0 as f64, x1 as f64, y1 as f64)),
+            None => {
+                self.pending_fill = None;
+                self.clip_aa_pixels.clear();
+                Some((0.0, 0.0, 0.0, 0.0))
+            }
+        };
     }
 
     /// Sub-pixel dash duty cycle applied only over `cov` (row-major `bw * bh`).
@@ -2987,48 +3379,109 @@ impl Interp {
         } else {
             self.device_subs()
         };
-        if !self.subs.is_empty() {
+        if !self.subs.is_empty() && self.oc_hidden_depth == 0 {
             match mode {
                 PaintMode::Fill(rule) => {
-                    if let Some(bounds) = render_region_bbox(
-                        &device,
-                        self.width,
-                        self.height,
-                        rule,
-                        self.clip_bbox,
-                        &mut self.scratch,
-                    ) {
-                        if self.gs.fill_cs == 3 {
-                            let pat = self.gs.fill_pattern.clone();
-                            let uncol = self.gs.fill.rgb();
-                            let a = self.gs.fill_alpha;
-                            let b = self.gs.blend;
-                            if let Some(pat) = pat {
-                                self.paint_pattern(
-                                    &pat,
-                                    uncol,
-                                    bounds,
+                    let view_box =
+                        self.clip_bbox
+                            .unwrap_or((0.0, 0.0, self.width as f64, self.height as f64));
+                    if self.gs.fill_cs != 3 && is_full_cover_rect(&device, view_box) {
+                        if self.gs.fill_alpha >= 1.0
+                            && self.gs.blend == crate::gstate::BM_NORMAL
+                            && self.gs.smask.is_none()
+                            && self.clip_mask.is_some()
+                            && self.clip_aa_valid
+                        {
+                            let rgb = self.gs.fill.rgb();
+                            let mask = self.clip_mask.as_deref().unwrap();
+                            let mut ga_ref = ga.as_deref_mut();
+                            self.clip_aa_pixels.retain(|&idx_u32| {
+                                let idx = idx_u32 as usize;
+                                let c = mask[idx];
+                                if c == 0 {
+                                    return false;
+                                }
+                                if c < 255 {
+                                    composite_px(
+                                        &mut out.data,
+                                        idx * 3,
+                                        ga_ref.as_deref_mut(),
+                                        idx,
+                                        rgb,
+                                        c as u32,
+                                        crate::gstate::BM_NORMAL,
+                                        true,
+                                    );
+                                }
+                                true
+                            });
+                            self.pending_fill = Some(rgb);
+                        } else {
+                            self.flush_pending_fill(out, ga.as_deref_mut());
+                            let bx0 =
+                                (view_box.0.floor().max(0.0) as usize).min(self.width as usize);
+                            let by0 =
+                                (view_box.1.floor().max(0.0) as usize).min(self.height as usize);
+                            let bx1 =
+                                (view_box.2.ceil().max(0.0) as usize).min(self.width as usize);
+                            let by1 =
+                                (view_box.3.ceil().max(0.0) as usize).min(self.height as usize);
+                            if bx1 > bx0 && by1 > by0 {
+                                composite_solid_clipped(
                                     out,
                                     ga.as_deref_mut(),
-                                    a,
-                                    b,
+                                    self.width as usize,
+                                    (bx0, by0, bx1, by1),
+                                    self.clip_mask.as_deref(),
+                                    self.gs.smask.as_deref(),
+                                    self.gs.fill.rgb(),
+                                    self.gs.fill_alpha,
+                                    self.gs.blend,
                                 );
-                            } else {
-                                self.unsupported(b"scn");
                             }
-                        } else {
-                            composite_bbox(
-                                out,
-                                ga.as_deref_mut(),
-                                self.width as usize,
-                                bounds,
-                                &self.scratch.cov,
-                                self.clip_mask.as_deref(),
-                                self.gs.smask.as_deref(),
-                                self.gs.fill.rgb(),
-                                self.gs.fill_alpha,
-                                self.gs.blend,
-                            );
+                        }
+                    } else {
+                        self.flush_pending_fill(out, ga.as_deref_mut());
+                        if let Some(bounds) = render_region_bbox(
+                            &device,
+                            self.width,
+                            self.height,
+                            rule,
+                            self.clip_bbox,
+                            &mut self.scratch,
+                        ) {
+                            if self.gs.fill_cs == 3 {
+                                let pat = self.gs.fill_pattern.clone();
+                                let uncol = self.gs.fill.rgb();
+                                let a = self.gs.fill_alpha;
+                                let b = self.gs.blend;
+                                if let Some(pat) = pat {
+                                    self.paint_pattern(
+                                        &pat,
+                                        uncol,
+                                        bounds,
+                                        out,
+                                        ga.as_deref_mut(),
+                                        a,
+                                        b,
+                                    );
+                                } else {
+                                    self.unsupported(b"scn");
+                                }
+                            } else {
+                                composite_bbox(
+                                    out,
+                                    ga.as_deref_mut(),
+                                    self.width as usize,
+                                    bounds,
+                                    &self.scratch.cov,
+                                    self.clip_mask.as_deref(),
+                                    self.gs.smask.as_deref(),
+                                    self.gs.fill.rgb(),
+                                    self.gs.fill_alpha,
+                                    self.gs.blend,
+                                );
+                            }
                         }
                     }
                 }
@@ -3080,97 +3533,220 @@ impl Interp {
                     }
                 }
                 PaintMode::FillStroke(rule) => {
-                    if let Some(bounds) = render_region_bbox(
-                        &device,
-                        self.width,
-                        self.height,
-                        rule,
-                        self.clip_bbox,
-                        &mut self.scratch,
-                    ) {
-                        if self.gs.fill_cs == 3 {
-                            let pat = self.gs.fill_pattern.clone();
-                            let uncol = self.gs.fill.rgb();
-                            let a = self.gs.fill_alpha;
-                            let b = self.gs.blend;
-                            if let Some(pat) = pat {
-                                self.paint_pattern(
-                                    &pat,
-                                    uncol,
-                                    bounds,
-                                    out,
-                                    ga.as_deref_mut(),
-                                    a,
-                                    b,
-                                );
-                            } else {
-                                self.unsupported(b"scn");
-                            }
-                        } else {
-                            composite_bbox(
-                                out,
-                                ga.as_deref_mut(),
-                                self.width as usize,
-                                bounds,
-                                &self.scratch.cov,
-                                self.clip_mask.as_deref(),
-                                self.gs.smask.as_deref(),
-                                self.gs.fill.rgb(),
-                                self.gs.fill_alpha,
-                                self.gs.blend,
-                            );
+                    // ISO 32000-1 §11.7.4.4: when fill or stroke is translucent
+                    // (solid colors), fill and stroke form one non-isolated
+                    // knockout object — stroke knocks out fill in the overlap.
+                    if self.gs.fill_cs != 3
+                        && self.gs.stroke_cs != 3
+                        && (self.gs.fill_alpha < 1.0 || self.gs.stroke_alpha < 1.0)
+                    {
+                        let fill_data = render_region_bbox(
+                            &device,
+                            self.width,
+                            self.height,
+                            rule,
+                            self.clip_bbox,
+                            &mut self.scratch,
+                        )
+                        .map(|b| {
+                            let len = (b.2 - b.0) * (b.3 - b.1);
+                            (b, self.scratch.cov[..len].to_vec())
+                        });
+                        let stroked = self.stroke_polys();
+                        let stroke_bounds = render_region_bbox(
+                            &stroked,
+                            self.width,
+                            self.height,
+                            FillRule::Nonzero,
+                            self.clip_bbox,
+                            &mut self.scratch,
+                        );
+                        if let Some(sb) = stroke_bounds {
+                            self.apply_dash_duty_bbox(sb.2 - sb.0, sb.3 - sb.1);
                         }
-                    }
-                    let stroked = self.stroke_polys();
-                    if let Some(bounds) = render_region_bbox(
-                        &stroked,
-                        self.width,
-                        self.height,
-                        FillRule::Nonzero,
-                        self.clip_bbox,
-                        &mut self.scratch,
-                    ) {
-                        let bw = bounds.2 - bounds.0;
-                        let bh = bounds.3 - bounds.1;
-                        self.apply_dash_duty_bbox(bw, bh);
-                        if self.gs.stroke_cs == 3 {
-                            let pat = self.gs.stroke_pattern.clone();
-                            let uncol = self.gs.stroke.rgb();
-                            let a = self.gs.stroke_alpha;
-                            let b = self.gs.blend;
-                            if let Some(pat) = pat {
-                                self.paint_pattern(
-                                    &pat,
-                                    uncol,
-                                    bounds,
+                        let union = match (fill_data.as_ref().map(|(b, _)| *b), stroke_bounds) {
+                            (Some(a), Some(b)) => {
+                                Some((a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
+                            }
+                            (Some(a), None) => Some(a),
+                            (None, Some(b)) => Some(b),
+                            (None, None) => None,
+                        };
+                        if let Some((ux0, uy0, ux1, uy1)) = union {
+                            let w = self.width as usize;
+                            let fill_rgb = self.gs.fill.rgb();
+                            let stroke_rgb = self.gs.stroke.rgb();
+                            let ca = self.gs.fill_alpha;
+                            let cap_a = self.gs.stroke_alpha;
+                            let blend = self.gs.blend;
+                            let separable = crate::gstate::blend_separable(blend);
+                            let clip_mask = self.clip_mask.as_deref();
+                            let smask = self.gs.smask.as_deref();
+                            let s_cov_buf = &self.scratch.cov;
+                            for y in uy0..uy1 {
+                                let row_off = y * w;
+                                for x in ux0..ux1 {
+                                    let fc = match fill_data.as_ref() {
+                                        Some(((fx0, fy0, fx1, fy1), buf))
+                                            if x >= *fx0 && x < *fx1 && y >= *fy0 && y < *fy1 =>
+                                        {
+                                            buf[(y - *fy0) * (*fx1 - *fx0) + (x - *fx0)] as f64
+                                                / 255.0
+                                        }
+                                        _ => 0.0,
+                                    };
+                                    let sc = match stroke_bounds {
+                                        Some((sx0, sy0, sx1, sy1))
+                                            if x >= sx0 && x < sx1 && y >= sy0 && y < sy1 =>
+                                        {
+                                            s_cov_buf[(y - sy0) * (sx1 - sx0) + (x - sx0)] as f64
+                                                / 255.0
+                                        }
+                                        _ => 0.0,
+                                    };
+                                    if fc == 0.0 && sc == 0.0 {
+                                        continue;
+                                    }
+                                    let af = fc * (1.0 - sc) * ca;
+                                    let as_ = sc * cap_a;
+                                    let a_tot = af + as_;
+                                    if a_tot <= 0.0 {
+                                        continue;
+                                    }
+                                    let pidx = row_off + x;
+                                    let mut env = 1.0;
+                                    if let Some(m) = clip_mask {
+                                        env *= m[pidx] as f64 / 255.0;
+                                    }
+                                    if let Some(sm) = smask {
+                                        env *= sm[pidx] as f64 / 255.0;
+                                    }
+                                    let ci = (a_tot * env * 255.0).round().clamp(0.0, 255.0) as u32;
+                                    if ci == 0 {
+                                        continue;
+                                    }
+                                    let wf = af / a_tot;
+                                    let ws = as_ / a_tot;
+                                    let rgb = [
+                                        (fill_rgb[0] as f64 * wf + stroke_rgb[0] as f64 * ws)
+                                            .round()
+                                            .clamp(0.0, 255.0)
+                                            as u8,
+                                        (fill_rgb[1] as f64 * wf + stroke_rgb[1] as f64 * ws)
+                                            .round()
+                                            .clamp(0.0, 255.0)
+                                            as u8,
+                                        (fill_rgb[2] as f64 * wf + stroke_rgb[2] as f64 * ws)
+                                            .round()
+                                            .clamp(0.0, 255.0)
+                                            as u8,
+                                    ];
+                                    composite_px(
+                                        &mut out.data,
+                                        pidx * 3,
+                                        ga.as_deref_mut(),
+                                        pidx,
+                                        rgb,
+                                        ci,
+                                        blend,
+                                        separable,
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        if let Some(bounds) = render_region_bbox(
+                            &device,
+                            self.width,
+                            self.height,
+                            rule,
+                            self.clip_bbox,
+                            &mut self.scratch,
+                        ) {
+                            if self.gs.fill_cs == 3 {
+                                let pat = self.gs.fill_pattern.clone();
+                                let uncol = self.gs.fill.rgb();
+                                let a = self.gs.fill_alpha;
+                                let b = self.gs.blend;
+                                if let Some(pat) = pat {
+                                    self.paint_pattern(
+                                        &pat,
+                                        uncol,
+                                        bounds,
+                                        out,
+                                        ga.as_deref_mut(),
+                                        a,
+                                        b,
+                                    );
+                                } else {
+                                    self.unsupported(b"scn");
+                                }
+                            } else {
+                                composite_bbox(
                                     out,
                                     ga.as_deref_mut(),
-                                    a,
-                                    b,
+                                    self.width as usize,
+                                    bounds,
+                                    &self.scratch.cov,
+                                    self.clip_mask.as_deref(),
+                                    self.gs.smask.as_deref(),
+                                    self.gs.fill.rgb(),
+                                    self.gs.fill_alpha,
+                                    self.gs.blend,
                                 );
-                            } else {
-                                self.unsupported(b"SCN");
                             }
-                        } else {
-                            composite_bbox(
-                                out,
-                                ga.as_deref_mut(),
-                                self.width as usize,
-                                bounds,
-                                &self.scratch.cov,
-                                self.clip_mask.as_deref(),
-                                self.gs.smask.as_deref(),
-                                self.gs.stroke.rgb(),
-                                self.gs.stroke_alpha,
-                                self.gs.blend,
-                            );
+                        }
+                        let stroked = self.stroke_polys();
+                        if let Some(bounds) = render_region_bbox(
+                            &stroked,
+                            self.width,
+                            self.height,
+                            FillRule::Nonzero,
+                            self.clip_bbox,
+                            &mut self.scratch,
+                        ) {
+                            let bw = bounds.2 - bounds.0;
+                            let bh = bounds.3 - bounds.1;
+                            self.apply_dash_duty_bbox(bw, bh);
+                            if self.gs.stroke_cs == 3 {
+                                let pat = self.gs.stroke_pattern.clone();
+                                let uncol = self.gs.stroke.rgb();
+                                let a = self.gs.stroke_alpha;
+                                let b = self.gs.blend;
+                                if let Some(pat) = pat {
+                                    self.paint_pattern(
+                                        &pat,
+                                        uncol,
+                                        bounds,
+                                        out,
+                                        ga.as_deref_mut(),
+                                        a,
+                                        b,
+                                    );
+                                } else {
+                                    self.unsupported(b"SCN");
+                                }
+                            } else {
+                                composite_bbox(
+                                    out,
+                                    ga.as_deref_mut(),
+                                    self.width as usize,
+                                    bounds,
+                                    &self.scratch.cov,
+                                    self.clip_mask.as_deref(),
+                                    self.gs.smask.as_deref(),
+                                    self.gs.stroke.rgb(),
+                                    self.gs.stroke_alpha,
+                                    self.gs.blend,
+                                );
+                            }
                         }
                     }
                 }
             }
         }
         if let Some(rule) = self.pending_clip.take() {
-            self.push_clip(&device, rule);
+            self.push_clip(&device, rule, out, ga);
         }
         self.path.clear();
         self.subs.clear();
@@ -3214,11 +3790,11 @@ impl Interp {
         shape_cov: &[u8],
         bounds: (usize, usize, usize, usize),
         out: &mut Rgb,
-        ga: Option<&mut [u8]>,
+        mut ga: Option<&mut [u8]>,
         alpha: f64,
         blend: u8,
     ) {
-        if ga.is_some() || !matches!(sh.stype, 2 | 3) {
+        if !matches!(sh.stype, 2 | 3) {
             self.unsupported(b"scn");
             return;
         }
@@ -3394,7 +3970,7 @@ impl Interp {
                 composite_px(
                     &mut out.data,
                     row_off + x * 3,
-                    None,
+                    ga.as_deref_mut(),
                     b_page + x,
                     rgb,
                     ci,
@@ -3706,11 +4282,15 @@ impl Interp {
                     clip_mask: None,
                     clip_bbox: None,
                     clip_stack: Vec::new(),
+                    pending_fill: None,
+                    clip_aa_pixels: Vec::new(),
+                    clip_aa_valid: false,
                     path: Vec::new(),
                     subs: Vec::new(),
                     pending_clip: None,
                     scratch: RasterScratch::default(),
                     form_cache: std::collections::HashMap::new(),
+                    form_cache_bytes: 0,
                     shadings: inner.shadings.clone(),
                     xobjects: Arc::new(inner.xobjects.clone()),
                     images: Arc::new(inner.images.clone()),
@@ -3718,6 +4298,9 @@ impl Interp {
                     gstates: inner.gstates.clone(),
                     fonts,
                     patterns: Arc::new(inner.patterns.clone()),
+                    oc_props: Arc::new(Vec::new()),
+                    mc_stack: Vec::new(),
+                    oc_hidden_depth: 0,
                     xobj_depth: self.xobj_depth + 1,
                     err: None,
                 };
@@ -4140,6 +4723,123 @@ impl Interp {
     }
 }
 
+/// True when `subs` is a single closed axis-aligned rectangle strictly
+/// covering `bounds` (lets full-page fills under clips skip edge sweeping).
+fn is_full_cover_rect(subs: &[SubPath], bounds: (f64, f64, f64, f64)) -> bool {
+    if subs.len() != 1 || bounds.2 <= bounds.0 || bounds.3 <= bounds.1 {
+        return false;
+    }
+    let pts = &subs[0].pts;
+    if pts.len() != 5 {
+        return false;
+    }
+    if (pts[0].x - pts[4].x).abs() > 1e-6 || (pts[0].y - pts[4].y).abs() > 1e-6 {
+        return false;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for i in 0..4 {
+        let (a, b) = (pts[i], pts[i + 1]);
+        let dx = (b.x - a.x).abs();
+        let dy = (b.y - a.y).abs();
+        if dx > 1e-6 && dy > 1e-6 {
+            return false;
+        }
+        min_x = min_x.min(a.x);
+        max_x = max_x.max(a.x);
+        min_y = min_y.min(a.y);
+        max_y = max_y.max(a.y);
+    }
+    min_x <= bounds.0 && max_x >= bounds.2 && min_y <= bounds.1 && max_y >= bounds.3
+}
+
+/// Composite a solid color at full shape coverage (`cov = 255`) over `bounds`
+/// masked directly by `clip_mask` and `smask` (avoids rasterizing full-clip rects).
+#[allow(clippy::too_many_arguments)]
+fn composite_solid_clipped(
+    out: &mut Rgb,
+    mut ga: Option<&mut [u8]>,
+    w: usize,
+    bounds: (usize, usize, usize, usize),
+    clip_mask: Option<&[u8]>,
+    smask: Option<&[u8]>,
+    rgb: [u8; 3],
+    alpha: f64,
+    blend: u8,
+) {
+    let (x0, y0, x1, y1) = bounds;
+    let sw = 3 * w;
+    let separable = crate::gstate::blend_separable(blend);
+    for y in y0..y1 {
+        let b_page = y * w;
+        let b_rgb = y * sw;
+        let mut x = x0;
+        if let Some(m) = clip_mask {
+            while x + 8 <= x1 {
+                let word = u64::from_ne_bytes(m[b_page + x..b_page + x + 8].try_into().unwrap());
+                if word == 0 {
+                    x += 8;
+                    continue;
+                }
+                for k in 0..8 {
+                    let xx = x + k;
+                    let c0 = m[b_page + xx];
+                    if c0 == 0 {
+                        continue;
+                    }
+                    let c = match smask {
+                        Some(sm) => ((c0 as u32 * sm[b_page + xx] as u32) / 255) as u8,
+                        None => c0,
+                    };
+                    let ci = ((c as f64) * alpha).round().clamp(0.0, 255.0) as u32;
+                    if ci == 0 {
+                        continue;
+                    }
+                    composite_px(
+                        &mut out.data,
+                        b_rgb + xx * 3,
+                        ga.as_deref_mut(),
+                        b_page + xx,
+                        rgb,
+                        ci,
+                        blend,
+                        separable,
+                    );
+                }
+                x += 8;
+            }
+        }
+        while x < x1 {
+            let c0 = match clip_mask {
+                Some(m) => m[b_page + x],
+                None => 255,
+            };
+            if c0 != 0 {
+                let c = match smask {
+                    Some(sm) => ((c0 as u32 * sm[b_page + x] as u32) / 255) as u8,
+                    None => c0,
+                };
+                let ci = ((c as f64) * alpha).round().clamp(0.0, 255.0) as u32;
+                if ci != 0 {
+                    composite_px(
+                        &mut out.data,
+                        b_rgb + x * 3,
+                        ga.as_deref_mut(),
+                        b_page + x,
+                        rgb,
+                        ci,
+                        blend,
+                        separable,
+                    );
+                }
+            }
+            x += 1;
+        }
+    }
+}
+
 /// Composite bbox-local `cov` (`(x1-x0) * (y1-y0)`) directly over `out` (+ `ga`).
 #[allow(clippy::too_many_arguments)]
 fn composite_bbox(
@@ -4508,11 +5208,15 @@ fn render_pattern_tile(
         clip_mask: None,
         clip_bbox,
         clip_stack: Vec::new(),
+        pending_fill: None,
+        clip_aa_pixels: Vec::new(),
+        clip_aa_valid: false,
         path: Vec::new(),
         subs: Vec::new(),
         pending_clip: None,
         scratch: RasterScratch::default(),
         form_cache: std::collections::HashMap::new(),
+        form_cache_bytes: 0,
         shadings: inner.shadings.clone(),
         xobjects: Arc::new(inner.xobjects.clone()),
         images: Arc::new(inner.images.clone()),
@@ -4520,6 +5224,9 @@ fn render_pattern_tile(
         gstates: inner.gstates.clone(),
         fonts,
         patterns: Arc::new(inner.patterns.clone()),
+        oc_props: Arc::new(Vec::new()),
+        mc_stack: Vec::new(),
+        oc_hidden_depth: 0,
         xobj_depth: 0,
         err: None,
     };
@@ -4530,6 +5237,110 @@ fn render_pattern_tile(
         rgb: rgb.data,
         alpha,
     })
+}
+
+/// Bilinearly resample and composite a cached isolated Form XObject onto `out`
+/// (+ `ga`) inside `form_clip_bbox`.
+#[allow(clippy::too_many_arguments)]
+fn composite_cached_form(
+    out: &mut Rgb,
+    mut ga: Option<&mut [u8]>,
+    cf: &CachedForm,
+    inv: Ctm,
+    form_clip_bbox: (f64, f64, f64, f64),
+    w: usize,
+    sw: usize,
+    clip_mask: Option<&[u8]>,
+    smask: Option<&[u8]>,
+    ca: f64,
+    blend: u8,
+    separable: bool,
+) {
+    let [ia, ib, ic, id, ie, iff] = inv.0;
+    let [bx0, by0, bx1, by1] = cf.bbox;
+    let sx = cf.w as f64 / (bx1 - bx0);
+    let sy = cf.h as f64 / (by1 - by0);
+    let x0 = (form_clip_bbox.0.floor().max(0.0) as usize).min(w);
+    let y0 = (form_clip_bbox.1.floor().max(0.0) as usize).min(out.height as usize);
+    let x1 = (form_clip_bbox.2.ceil().max(0.0) as usize).min(w);
+    let y1 = (form_clip_bbox.3.ceil().max(0.0) as usize).min(out.height as usize);
+    let cw = cf.w as isize;
+    let ch = cf.h as isize;
+    let cwu = cf.w as usize;
+    let sample = |ix: isize, iy: isize| -> (f64, f64, f64, f64) {
+        if ix < 0 || iy < 0 || ix >= cw || iy >= ch {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+        let idx = (iy as usize) * cwu + (ix as usize);
+        (
+            cf.rgb[idx * 3] as f64,
+            cf.rgb[idx * 3 + 1] as f64,
+            cf.rgb[idx * 3 + 2] as f64,
+            cf.alpha[idx] as f64,
+        )
+    };
+    for y in y0..y1 {
+        let cy = y as f64 + 0.5;
+        let row_p = y * w;
+        let row_b = y * sw;
+        for x in x0..x1 {
+            let cx = x as f64 + 0.5;
+            let u = ia * cx + ic * cy + ie;
+            let v = ib * cx + id * cy + iff;
+            let fx = (u - bx0) * sx - 0.5;
+            let fy = (v - by0) * sy - 0.5;
+            if fx < -1.0 || fy < -1.0 || fx > cw as f64 || fy > ch as f64 {
+                continue;
+            }
+            let ix0 = fx.floor() as isize;
+            let iy0 = fy.floor() as isize;
+            let tx = fx - ix0 as f64;
+            let ty = fy - iy0 as f64;
+            let p00 = sample(ix0, iy0);
+            let p10 = sample(ix0 + 1, iy0);
+            let p01 = sample(ix0, iy0 + 1);
+            let p11 = sample(ix0 + 1, iy0 + 1);
+            let w00 = (1.0 - tx) * (1.0 - ty);
+            let w10 = tx * (1.0 - ty);
+            let w01 = (1.0 - tx) * ty;
+            let w11 = tx * ty;
+            let a = w00 * p00.3 + w10 * p10.3 + w01 * p01.3 + w11 * p11.3;
+            if a <= 0.5 {
+                continue;
+            }
+            let pidx = row_p + x;
+            let mut cov = a;
+            if let Some(m) = clip_mask {
+                cov *= m[pidx] as f64 / 255.0;
+            }
+            if let Some(sm) = smask {
+                cov *= sm[pidx] as f64 / 255.0;
+            }
+            cov *= ca;
+            let ci = cov.round().clamp(0.0, 255.0) as u32;
+            if ci == 0 {
+                continue;
+            }
+            let r = w00 * p00.0 + w10 * p10.0 + w01 * p01.0 + w11 * p11.0;
+            let g = w00 * p00.1 + w10 * p10.1 + w01 * p01.1 + w11 * p11.1;
+            let b = w00 * p00.2 + w10 * p10.2 + w01 * p01.2 + w11 * p11.2;
+            let src = [
+                (r / a * 255.0).round().clamp(0.0, 255.0) as u8,
+                (g / a * 255.0).round().clamp(0.0, 255.0) as u8,
+                (b / a * 255.0).round().clamp(0.0, 255.0) as u8,
+            ];
+            composite_px(
+                &mut out.data,
+                row_b + x * 3,
+                ga.as_deref_mut(),
+                pidx,
+                src,
+                ci,
+                blend,
+                separable,
+            );
+        }
+    }
 }
 
 /// One band of the isolated-group composite (`op_do`): the group buffer
@@ -4618,6 +5429,78 @@ fn sh1_band(
     use std::sync::atomic::Ordering;
     let [ia, ib, ic, id, ie, iff] = inv.0;
     let rows = band.len() / sw;
+    if func.has_feistel() {
+        const FC: usize = 512;
+        let mut xs = vec![0.0f64; FC];
+        let mut ys = vec![0.0f64; FC];
+        let mut px_xs = vec![0usize; FC];
+        let mut out_vals = vec![[0.0f64; 4]; FC];
+        for r in 0..rows {
+            if aborted.load(Ordering::Relaxed) {
+                return;
+            }
+            let y = (row0 + r) as f64;
+            let cy = y + 0.5;
+            let b_rgb = r * sw;
+            let mut x = x0;
+            while x < x1 {
+                let mut n = 0usize;
+                while n < FC && x < x1 {
+                    let cx = x as f64 + 0.5;
+                    let sx = ia * cx + ic * cy + ie;
+                    let sy = ib * cx + id * cy + iff;
+                    if let Some((a, b)) = domain_fit(sx, sy, domain, extend) {
+                        xs[n] = a;
+                        ys[n] = b;
+                        px_xs[n] = x;
+                        n += 1;
+                    }
+                    x += 1;
+                }
+                if n == 0 {
+                    continue;
+                }
+                if func
+                    .eval_feistel_batch(&xs[..n], &ys[..n], comps, &mut out_vals[..n])
+                    .is_err()
+                {
+                    aborted.store(true, Ordering::Relaxed);
+                    return;
+                }
+                for i in 0..n {
+                    let xx = px_xs[i];
+                    let c = match mask {
+                        Some(m) => m[(row0 + r) * w + xx],
+                        None => 255,
+                    };
+                    let ci = shade_cov(c as u32, smask, (row0 + r) * w + xx, alpha);
+                    if ci == 0 {
+                        continue;
+                    }
+                    let rgb = Color {
+                        cs: match comps {
+                            1 => 0,
+                            3 => 1,
+                            _ => 2,
+                        },
+                        v: out_vals[i],
+                    }
+                    .rgb();
+                    composite_px(
+                        band,
+                        b_rgb + xx * 3,
+                        ga.as_deref_mut(),
+                        r * w + xx,
+                        rgb,
+                        ci,
+                        blend,
+                        separable,
+                    );
+                }
+            }
+        }
+        return;
+    }
     if func.simd_safe() {
         // SIMD lockstep: four pixels through the static plan at once
         // (lane-wise IEEE-identical to the scalar path).
@@ -5301,7 +6184,13 @@ fn zero_outside(acc: &mut [u8], w: u32, h: u32, region: (f64, f64, f64, f64)) {
 }
 
 /// Zero the pixels of `acc` inside `old` but outside `new` (region shrink).
-fn zero_between(acc: &mut [u8], w: u32, old: (f64, f64, f64, f64), new: (f64, f64, f64, f64)) {
+fn zero_between(
+    acc: &mut [u8],
+    w: u32,
+    old: (f64, f64, f64, f64),
+    new: (f64, f64, f64, f64),
+    pending: &mut Option<ClipPendingFill<'_>>,
+) {
     let (ox0, oy0, ox1, oy1) = old;
     let (nx0, ny0, nx1, ny1) = new;
     let h = acc.len() / w as usize;
@@ -5313,15 +6202,15 @@ fn zero_between(acc: &mut [u8], w: u32, old: (f64, f64, f64, f64), new: (f64, f6
         let base = y * w as usize;
         let row = &mut acc[base..base + w as usize];
         if (y as f64) < ny0 || (y as f64) >= ny1 {
-            row[ox0..ox1].fill(0);
+            zero_clip_slice(row, base, ox0, ox1, pending);
         } else {
             let a = (nx0 as usize).clamp(ox0, ox1);
             let b = (nx1 as usize).clamp(ox0, ox1);
             if a > ox0 {
-                row[ox0..a].fill(0);
+                zero_clip_slice(row, base, ox0, a, pending);
             }
             if b < ox1 {
-                row[b..ox1].fill(0);
+                zero_clip_slice(row, base, b, ox1, pending);
             }
         }
     }
@@ -5629,6 +6518,7 @@ mod tests {
         // Luminosity masks start with a black (transparent) backdrop per ISO
         // 32000-1 §11.6.5.2. Paint black over x∈[0,10) and white over x∈[10,20).
         let form = crate::xobject::XObject {
+            obj_num: 0,
             name: Vec::new(),
             content: b"0 g 0 0 10 20 re f 1 g 10 0 10 20 re f".to_vec(),
             bbox: [0.0, 0.0, 20.0, 20.0],
@@ -5768,6 +6658,7 @@ mod tests {
         // A full-page red mesh under a luminosity mask (black backdrop, black
         // over x∈[0,10) and white over x∈[10,20)).
         let form = crate::xobject::XObject {
+            obj_num: 0,
             name: Vec::new(),
             content: b"0 g 0 0 10 20 re f 1 g 10 0 10 20 re f".to_vec(),
             bbox: [0.0, 0.0, 20.0, 20.0],
@@ -6054,6 +6945,7 @@ mod tests {
 
     fn test_xobject(name: &[u8], content: &[u8], matrix: [f64; 6]) -> crate::xobject::XObject {
         crate::xobject::XObject {
+            obj_num: 0,
             name: name.to_vec(),
             content: content.to_vec(),
             bbox: [0.0, 0.0, 10.0, 10.0],
