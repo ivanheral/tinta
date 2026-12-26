@@ -204,8 +204,15 @@ impl PdfDoc {
     /// Page dimensions in PDF points (1/72 inch), rotate/user-unit aware.
     pub fn page_size_pt(&self, index: usize) -> Result<(f64, f64)> {
         if let Some(e) = &self.engine {
-            if let Ok(m) = e.page_metrics(index as u64) {
-                return Ok((m.w_pt, m.h_pt));
+            match e.page_metrics(index as u64) {
+                Ok(m) => return Ok((m.w_pt, m.h_pt)),
+                Err(err) => {
+                    // Never feed a deep/cyclic page tree into MuPDF's recursive walk.
+                    let msg = err.to_string();
+                    if msg.contains("page tree too deep") || msg.contains("cyclic") {
+                        return Err(err.into());
+                    }
+                }
             }
         }
         let b = self.page(index)?.bounds()?;
@@ -314,7 +321,16 @@ impl PdfDoc {
         }
         let bundle = match engine.page_bundle(index as u64) {
             Ok(b) => b,
-            Err(e) => return (Err(e.into()), 0),
+            Err(e) => {
+                // Never feed a deep/cyclic page tree into MuPDF's recursive walk.
+                let msg = e.to_string();
+                let depth = if msg.contains("page tree too deep") || msg.contains("cyclic") {
+                    u64::MAX
+                } else {
+                    0
+                };
+                return (Err(e.into()), depth);
+            }
         };
         let depth = bundle.tree_depth;
         if bundle.has_annotations {

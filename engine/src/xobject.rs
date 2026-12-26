@@ -18,6 +18,7 @@ use crate::shade::Shading;
 use crate::store::Store;
 use crate::xref::Entry;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 /// Cap on recursive `/Resources` resolution of nested Form XObjects: a
 /// pathological chain (or a cycle the visited-set misses) stops here with
@@ -79,12 +80,112 @@ pub struct ImageX {
     /// Byte offset + length of the (compressed) stream in the source file.
     pub offset: u64,
     pub len: u64,
+    /// Optional pre-decoded RGB8 buffer (`w * h * 3`) for images using
+    /// `/Indexed` colorspaces, multi-stage filter chains, or `/SMask`
+    /// (bounded to <= 4 MP so giant images stay streamed from disk).
+    pub decoded_rgb: Option<Arc<Vec<u8>>>,
+    /// Optional per-image `/SMask` alpha buffer (`smask_size.0 * smask_size.1`).
+    pub smask_alpha: Option<Arc<Vec<u8>>>,
+    pub smask_size: (u32, u32),
 }
 
-/// Resolve a `/Resources/XObject` dictionary's `/Image` entries that the
-/// engine can stream-paint: DeviceRGB/DeviceGray, 8 bpc, raw or single-stage
-/// Flate (with optional TIFF/PNG predictors), no `/SMask`/`/Mask`/`/Group`/`/OC`.
-/// Everything else is skipped so `Do` falls back to MuPDF.
+const MAX_PREDECODED_IMAGE_PX: u64 = 4_000_000;
+
+fn resolve_indexed_palette(store: &Store, cs_arr: &[Val]) -> Result<Option<(usize, Vec<u8>)>> {
+    // [/Indexed base hival lookup] (ISO 32000-1 §8.6.6.3)
+    if cs_arr.len() != 4 {
+        return Ok(None);
+    }
+    let base_comps = match crate::pages::resolve_val(store, cs_arr.get(1))? {
+        Some(Val::Name(n)) if n.as_ref() == b"DeviceRGB" => 3usize,
+        Some(Val::Name(n)) if n.as_ref() == b"DeviceGray" => 1usize,
+        _ => return Ok(None),
+    };
+    let Some(hival) = crate::pages::resolve_val(store, cs_arr.get(2))?
+        .and_then(|v| v.as_i64())
+        .filter(|&h| (0..=255).contains(&h))
+    else {
+        return Ok(None);
+    };
+    let n_entries = (hival as usize) + 1;
+    let need = n_entries * base_comps;
+    let lookup_raw = match crate::pages::resolve_val(store, cs_arr.get(3))? {
+        Some(Val::Str(s)) => s.as_ref().to_vec(),
+        Some(Val::Stream { dict, data, .. }) => {
+            let (filters, parms) = decompress::filter_chain(&dict);
+            decompress::apply_chain(data, &filters, &parms, 65536)?
+        }
+        _ => return Ok(None),
+    };
+    if lookup_raw.len() < need {
+        return Ok(None);
+    }
+    let mut rgb_lut = vec![0u8; n_entries * 3];
+    for i in 0..n_entries {
+        if base_comps == 3 {
+            rgb_lut[i * 3] = lookup_raw[i * 3];
+            rgb_lut[i * 3 + 1] = lookup_raw[i * 3 + 1];
+            rgb_lut[i * 3 + 2] = lookup_raw[i * 3 + 2];
+        } else {
+            let g = lookup_raw[i];
+            rgb_lut[i * 3] = g;
+            rgb_lut[i * 3 + 1] = g;
+            rgb_lut[i * 3 + 2] = g;
+        }
+    }
+    Ok(Some((hival as usize, rgb_lut)))
+}
+
+type DecodedMask = ((u32, u32), Arc<Vec<u8>>);
+
+fn decode_image_smask(store: &Store, sm_val: &Val) -> Result<Option<DecodedMask>> {
+    let Some(obj) = crate::pages::resolve_val(store, Some(sm_val))? else {
+        return Ok(None);
+    };
+    let Some((sdict, _, _, data)) = obj.as_stream() else {
+        return Ok(None);
+    };
+    if !matches!(sdict.get(b"Subtype"), Some(Val::Name(n)) if n.as_ref() == b"Image") {
+        return Ok(None);
+    }
+    if sdict.get_int(b"BitsPerComponent") != Some(8) {
+        return Ok(None);
+    }
+    if !matches!(sdict.get(b"ColorSpace"), Some(Val::Name(n)) if n.as_ref() == b"DeviceGray") {
+        return Ok(None);
+    }
+    let (Some(w), Some(h)) = (sdict.get_int(b"Width"), sdict.get_int(b"Height")) else {
+        return Ok(None);
+    };
+    if w <= 0 || h <= 0 || (w as u64).saturating_mul(h as u64) > MAX_PREDECODED_IMAGE_PX {
+        return Ok(None);
+    }
+    let (filters, parms) = decompress::filter_chain(sdict);
+    let mut raw = match decompress::apply_chain(data, &filters, &parms, STREAM_BUDGET) {
+        Ok(b) => b,
+        Err(_) => return Ok(None),
+    };
+    let need = (w as usize) * (h as usize);
+    if raw.len() < need {
+        return Ok(None);
+    }
+    raw.truncate(need);
+    if let Some(dec) = num_array(sdict, b"Decode", 2)? {
+        let (dl, dh) = (dec[0], dec[1]);
+        if dl != 0.0 || dh != 1.0 {
+            for px in &mut raw {
+                let v = dl + (*px as f64 / 255.0) * (dh - dl);
+                *px = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+    }
+    Ok(Some(((w as u32, h as u32), Arc::new(raw))))
+}
+
+/// Resolve a `/Resources/XObject` dictionary's `/Image` entries. Standard
+/// DeviceRGB/DeviceGray 8-bpc raw/single-Flate images stream straight from
+/// disk; `/Indexed`, multi-stage filter chains, and `/SMask` images up to
+/// 4 MP pre-decode into memory. Unsupported codecs/masks stay with MuPDF.
 pub fn images_from_res(store: &Store, res: &Val) -> Result<Vec<ImageX>> {
     let Some(sub) = crate::pages::res_subdict(store, res, b"XObject")? else {
         return Ok(Vec::new());
@@ -101,16 +202,15 @@ pub fn images_from_res(store: &Store, res: &Val) -> Result<Vec<ImageX>> {
         let Some(obj) = store.get(num)? else {
             continue;
         };
-        let Some((sdict, start, len, _)) = obj.as_stream() else {
+        let Some((sdict, start, len, data)) = obj.as_stream() else {
             continue;
         };
         match sdict.get(b"Subtype") {
             Some(Val::Name(n)) if n.as_ref() == b"Image" => {}
             _ => continue,
         }
-        // Masks/groups/rotations/optional-content are not this path.
-        if sdict.get(b"SMask").is_some()
-            || sdict.get(b"Mask").is_some()
+        // Color-key masks/groups/optional-content are not this path.
+        if sdict.get(b"Mask").is_some()
             || sdict.get(b"Group").is_some()
             || sdict.get(b"OC").is_some()
         {
@@ -127,62 +227,150 @@ pub fn images_from_res(store: &Store, res: &Val) -> Result<Vec<ImageX>> {
         if w <= 0 || h <= 0 {
             continue;
         }
-        let comps = match sdict.get(b"ColorSpace") {
-            Some(Val::Name(n)) if n.as_ref() == b"DeviceRGB" => 3,
-            Some(Val::Name(n)) if n.as_ref() == b"DeviceGray" => 1,
-            _ => continue,
-        };
         if sdict.get_int(b"BitsPerComponent") != Some(8) {
             continue;
         }
-        // Filter: absent (raw samples) or a single FlateDecode (optional PNG/TIFF
-        // predictor); multi-stage chains and other codecs stay with MuPDF.
-        let (filters, parms) = decompress::filter_chain(sdict);
-        let (flate, predictor) = match filters.len() {
-            0 => (false, FilterParms::default()),
-            1 => {
-                if filters[0] != *b"FlateDecode" && filters[0] != *b"Fl" {
+        let px_count = (w as u64).saturating_mul(h as u64);
+        let cs_val = crate::pages::resolve_val(store, sdict.get(b"ColorSpace"))?;
+        let mut indexed: Option<(usize, Vec<u8>)> = None;
+        let comps: u8 = match cs_val.as_ref() {
+            Some(Val::Name(n)) if n.as_ref() == b"DeviceRGB" => 3,
+            Some(Val::Name(n)) if n.as_ref() == b"DeviceGray" => 1,
+            Some(Val::Array(arr)) if matches!(arr.first(), Some(Val::Name(n)) if n.as_ref() == b"Indexed") =>
+            {
+                if px_count > MAX_PREDECODED_IMAGE_PX {
                     continue;
                 }
-                let p = parms[0];
-                if p.predictor > 1 && p.predictor != 2 && !(10..=15).contains(&p.predictor) {
+                let Some(pal) = resolve_indexed_palette(store, arr)? else {
                     continue;
-                }
-                (true, p)
+                };
+                indexed = Some(pal);
+                1
             }
             _ => continue,
         };
-        let Some(len) = len else {
+        let (filters, parms) = decompress::filter_chain(sdict);
+        let has_smask = sdict.get(b"SMask").is_some();
+        let simple_stream = indexed.is_none()
+            && !has_smask
+            && match filters.len() {
+                0 => true,
+                1 => {
+                    (filters[0] == *b"FlateDecode" || filters[0] == *b"Fl")
+                        && (parms[0].predictor <= 1
+                            || parms[0].predictor == 2
+                            || (10..=15).contains(&parms[0].predictor))
+                }
+                _ => false,
+            };
+        let smooth = sdict
+            .get(b"Interpolate")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if simple_stream {
+            let (Some(len), Some(Entry::Norm { .. })) = (len, store.xref.get(num)) else {
+                continue;
+            };
+            let flate = !filters.is_empty();
+            let predictor = if flate {
+                parms[0]
+            } else {
+                FilterParms::default()
+            };
+            let decode = num_array(sdict, b"Decode", 2 * comps as usize)?
+                .filter(|d| {
+                    d.iter()
+                        .enumerate()
+                        .any(|(i, v)| if i % 2 == 0 { *v != 0.0 } else { *v != 1.0 })
+                })
+                .unwrap_or_default();
+            out.push(ImageX {
+                name: name.as_ref().to_vec(),
+                w: w as u32,
+                h: h as u32,
+                comps,
+                smooth,
+                decode,
+                flate,
+                predictor,
+                offset: start as u64,
+                len,
+                decoded_rgb: None,
+                smask_alpha: None,
+                smask_size: (0, 0),
+            });
             continue;
-        };
-        // The stream must be a normal (file-resident) object: `start` is then
-        // a file offset, which is what the painter seeks to.
-        match store.xref.get(num) {
-            Some(Entry::Norm { .. }) => {}
-            _ => continue,
         }
-        // /Decode: keep only when non-identity (painter fast-paths empty).
-        let decode = num_array(sdict, b"Decode", 2 * comps as usize)?
-            .filter(|d| {
-                d.iter()
-                    .enumerate()
-                    .any(|(i, v)| if i % 2 == 0 { *v != 0.0 } else { *v != 1.0 })
-            })
-            .unwrap_or_default();
+        // Pre-decoded path (<= 4 MP): /Indexed, multi-stage filters, or /SMask.
+        if px_count > MAX_PREDECODED_IMAGE_PX {
+            continue;
+        }
+        let raw = match decompress::apply_chain(data, &filters, &parms, STREAM_BUDGET) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        let need = (w as usize) * (h as usize) * (comps as usize);
+        if raw.len() < need {
+            continue;
+        }
+        let mut rgb = vec![0u8; (w as usize) * (h as usize) * 3];
+        if let Some((hival, lut)) = indexed {
+            // /Decode on /Indexed defaults to [0, 2^bpc - 1]; skip custom /Decode.
+            if sdict.get(b"Decode").is_some() {
+                continue;
+            }
+            for i in 0..(w as usize) * (h as usize) {
+                let idx = (raw[i] as usize).min(hival);
+                rgb[i * 3] = lut[idx * 3];
+                rgb[i * 3 + 1] = lut[idx * 3 + 1];
+                rgb[i * 3 + 2] = lut[idx * 3 + 2];
+            }
+        } else {
+            let decode = num_array(sdict, b"Decode", 2 * comps as usize)?.unwrap_or_default();
+            for i in 0..(w as usize) * (h as usize) {
+                if comps == 1 {
+                    let mut v = raw[i] as f64 / 255.0;
+                    if decode.len() == 2 {
+                        v = (decode[0] + v * (decode[1] - decode[0])).clamp(0.0, 1.0);
+                    }
+                    let b = (v * 255.0).round() as u8;
+                    rgb[i * 3] = b;
+                    rgb[i * 3 + 1] = b;
+                    rgb[i * 3 + 2] = b;
+                } else {
+                    for ch in 0..3 {
+                        let mut v = raw[i * 3 + ch] as f64 / 255.0;
+                        if decode.len() == 6 {
+                            v = (decode[ch * 2] + v * (decode[ch * 2 + 1] - decode[ch * 2]))
+                                .clamp(0.0, 1.0);
+                        }
+                        rgb[i * 3 + ch] = (v * 255.0).round() as u8;
+                    }
+                }
+            }
+        }
+        let (smask_size, smask_alpha) = if let Some(sm_val) = sdict.get(b"SMask") {
+            match decode_image_smask(store, sm_val)? {
+                Some((sz, buf)) => (sz, Some(buf)),
+                None => continue,
+            }
+        } else {
+            ((0, 0), None)
+        };
         out.push(ImageX {
             name: name.as_ref().to_vec(),
             w: w as u32,
             h: h as u32,
-            comps,
-            smooth: sdict
-                .get(b"Interpolate")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            decode,
-            flate,
-            predictor,
-            offset: start as u64,
-            len,
+            comps: 3,
+            smooth,
+            decode: Vec::new(),
+            flate: false,
+            predictor: FilterParms::default(),
+            offset: 0,
+            len: 0,
+            decoded_rgb: Some(Arc::new(rgb)),
+            smask_alpha,
+            smask_size,
         });
     }
     Ok(out)

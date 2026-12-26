@@ -101,6 +101,8 @@ pub struct ExtGState {
     pub bm: u8,
     /// `/SMask`, if present.
     pub smask: Option<SoftMask>,
+    /// True when `/SMask /None` explicitly clears the active soft mask.
+    pub clear_smask: bool,
 }
 
 fn gstate_from_dict(name: Vec<u8>, d: &Dict) -> Option<ExtGState> {
@@ -169,8 +171,10 @@ fn gstate_from_dict(name: Vec<u8>, d: &Dict) -> Option<ExtGState> {
         }
         Some(_) => return None,
     };
-    let smask = match d.get(b"SMask") {
-        None | Some(Val::Name(_)) => None, // /SMask /None -> no soft mask
+    let (smask, clear_smask) = match d.get(b"SMask") {
+        None => (None, false),
+        Some(Val::Name(n)) if n.as_ref() == b"None" => (None, true),
+        Some(Val::Name(_)) => return None,
         Some(v) => {
             let sd = v.as_dict()?;
             // /TR (transfer function) or /BC (backdrop color) on /SMask are not
@@ -188,7 +192,7 @@ fn gstate_from_dict(name: Vec<u8>, d: &Dict) -> Option<ExtGState> {
                 Some(Val::Name(n)) if n.as_ref() == b"Alpha" => 1,
                 _ => 0, // Luminosity (default)
             };
-            Some(SoftMask { g, s, form: None })
+            (Some(SoftMask { g, s, form: None }), false)
         }
     };
     Some(ExtGState {
@@ -199,6 +203,7 @@ fn gstate_from_dict(name: Vec<u8>, d: &Dict) -> Option<ExtGState> {
         stroke_alpha_set,
         bm,
         smask,
+        clear_smask,
     })
 }
 

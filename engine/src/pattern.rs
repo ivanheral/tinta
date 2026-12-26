@@ -60,32 +60,65 @@ pub struct PatternInner {
     tile_cache: Mutex<Option<TileEntry>>,
 }
 
-/// Handle to a parsed tiling pattern, cheaply cloneable across graphics states
-/// and nested pattern/XObject calls.
+/// Shareable, immutable representation of one `PatternType 2` shading pattern.
+pub struct ShadingPattern {
+    pub matrix: [f64; 6],
+    pub shading: Shading,
+    /// Optional `/Background` color in shading's color space (ISO 32000-1 §8.7.4.3),
+    /// converted to RGB8 for areas outside the shading bounds.
+    pub background: Option<[u8; 3]>,
+}
+
 #[derive(Clone)]
-pub struct Pattern(Arc<PatternInner>);
+enum PatternKind {
+    Tiling(Arc<PatternInner>),
+    Shading(Arc<ShadingPattern>),
+}
+
+/// Handle to a parsed tiling or shading pattern, cheaply cloneable across
+/// graphics states and nested pattern/XObject calls.
+#[derive(Clone)]
+pub struct Pattern(PatternKind);
 
 impl fmt::Debug for Pattern {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Pattern")
-            .field("obj_num", &self.0.obj_num)
-            .field("paint_type", &self.0.paint_type)
-            .field("xstep", &self.0.xstep)
-            .field("ystep", &self.0.ystep)
-            .finish()
+        match &self.0 {
+            PatternKind::Tiling(p) => f
+                .debug_struct("Pattern::Tiling")
+                .field("obj_num", &p.obj_num)
+                .field("paint_type", &p.paint_type)
+                .field("xstep", &p.xstep)
+                .field("ystep", &p.ystep)
+                .finish(),
+            PatternKind::Shading(s) => f
+                .debug_struct("Pattern::Shading")
+                .field("stype", &s.shading.stype)
+                .finish(),
+        }
     }
 }
 
 impl Pattern {
     pub fn inner(&self) -> &PatternInner {
-        &self.0
+        match &self.0 {
+            PatternKind::Tiling(p) => p,
+            PatternKind::Shading(_) => panic!("called inner() on shading pattern"),
+        }
+    }
+
+    pub fn as_shading(&self) -> Option<&ShadingPattern> {
+        match &self.0 {
+            PatternKind::Shading(s) => Some(s),
+            PatternKind::Tiling(_) => None,
+        }
     }
 
     pub fn avg_rgba(
         &self,
         render_fn: &dyn Fn(&Pattern, u32, u32) -> Result<TileBitmap>,
     ) -> Result<[f64; 4]> {
-        if let Some(Some(avg)) = self.0.avg_cache.get() {
+        let inner = self.inner();
+        if let Some(Some(avg)) = inner.avg_cache.get() {
             return Ok(*avg);
         }
         let tile = render_fn(self, 64, 64)?;
@@ -107,7 +140,7 @@ impl Pattern {
             sb as f64 / denom,
             sa as f64 / denom,
         ];
-        let _ = self.0.avg_cache.set(Some(avg));
+        let _ = inner.avg_cache.set(Some(avg));
         Ok(avg)
     }
 
@@ -117,7 +150,8 @@ impl Pattern {
         th: u32,
         render_fn: &dyn Fn(&Pattern, u32, u32) -> Result<TileBitmap>,
     ) -> Result<Arc<TileBitmap>> {
-        if let Ok(guard) = self.0.tile_cache.lock() {
+        let inner = self.inner();
+        if let Ok(guard) = inner.tile_cache.lock() {
             if let Some(((cw, ch), ref bmp)) = *guard {
                 if cw == tw && ch == th {
                     return Ok(Arc::clone(bmp));
@@ -125,7 +159,7 @@ impl Pattern {
             }
         }
         let bmp = Arc::new(render_fn(self, tw, th)?);
-        if let Ok(mut guard) = self.0.tile_cache.lock() {
+        if let Ok(mut guard) = inner.tile_cache.lock() {
             *guard = Some(((tw, th), Arc::clone(&bmp)));
         }
         Ok(bmp)
@@ -186,26 +220,106 @@ pub(crate) fn patterns_from_res_inner(
     };
     let mut out = Vec::new();
     for (name, val) in dict.iter() {
-        let Some((num, _)) = val.as_ref() else {
-            continue;
-        };
-        if let Some(cached) = memo.get(&num) {
-            if let Some(p) = cached {
-                out.push((name.as_ref().to_vec(), p.clone()));
+        let obj_num = val.as_ref().map(|(n, _)| n);
+        if let Some(num) = obj_num {
+            if let Some(cached) = memo.get(&num) {
+                if let Some(p) = cached {
+                    out.push((name.as_ref().to_vec(), p.clone()));
+                }
+                continue;
             }
-            continue;
+            if visited.contains(&num) {
+                continue;
+            }
         }
-        if visited.contains(&num) {
-            continue;
-        }
-        let Some(obj) = store.get(num)? else {
-            memo.insert(num, None);
-            continue;
+        let obj = match obj_num {
+            Some(num) => match store.get(num)? {
+                Some(o) => o,
+                None => {
+                    memo.insert(num, None);
+                    continue;
+                }
+            },
+            None => val.clone(),
         };
         let Some((sdict, _, _, data)) = obj.as_stream() else {
-            // Shading patterns (PatternType 2) are dicts, not streams: omit so
-            // `scn` falls back to MuPDF honestly.
-            memo.insert(num, None);
+            // Shading patterns (PatternType 2) are dicts (inline or indirect).
+            if let Some(pdict) = obj.as_dict() {
+                if pdict.get_int(b"PatternType") == Some(2) {
+                    let matrix = match num_array(pdict, b"Matrix", 6)? {
+                        Some(m) => [m[0], m[1], m[2], m[3], m[4], m[5]],
+                        None => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    };
+                    if let Some(sh_val) = resolve_val(store, pdict.get(b"Shading"))? {
+                        if let Some(shading) =
+                            crate::shade::shading_from_dict(store, name.as_ref().to_vec(), &sh_val)?
+                        {
+                            let background = match sh_val
+                                .as_dict()
+                                .and_then(|sd| sd.get(b"Background"))
+                                .and_then(Val::as_array)
+                            {
+                                None => None,
+                                Some(arr) => {
+                                    let vals: Option<Vec<f64>> =
+                                        arr.iter().map(Val::as_f64).collect();
+                                    let Some(vals) = vals else {
+                                        continue;
+                                    };
+                                    match (shading.comps, vals.len()) {
+                                        (1, 1) => {
+                                            let g = (vals[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                                            Some([g, g, g])
+                                        }
+                                        (3, 3) => Some([
+                                            (vals[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                                            (vals[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                                            (vals[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                                        ]),
+                                        (4, 4) => {
+                                            let k1 = 1.0 - vals[3].clamp(0.0, 1.0);
+                                            Some([
+                                                (((1.0 - vals[0].clamp(0.0, 1.0)) * k1)
+                                                    .clamp(0.0, 1.0)
+                                                    * 255.0)
+                                                    .round()
+                                                    as u8,
+                                                (((1.0 - vals[1].clamp(0.0, 1.0)) * k1)
+                                                    .clamp(0.0, 1.0)
+                                                    * 255.0)
+                                                    .round()
+                                                    as u8,
+                                                (((1.0 - vals[2].clamp(0.0, 1.0)) * k1)
+                                                    .clamp(0.0, 1.0)
+                                                    * 255.0)
+                                                    .round()
+                                                    as u8,
+                                            ])
+                                        }
+                                        _ => continue,
+                                    }
+                                }
+                            };
+                            let pat = Pattern(PatternKind::Shading(Arc::new(ShadingPattern {
+                                matrix,
+                                shading,
+                                background,
+                            })));
+                            if let Some(num) = obj_num {
+                                memo.insert(num, Some(pat.clone()));
+                            }
+                            out.push((name.as_ref().to_vec(), pat));
+                            continue;
+                        }
+                    }
+                }
+            }
+            if let Some(num) = obj_num {
+                memo.insert(num, None);
+            }
+            continue;
+        };
+        let Some(num) = obj_num else {
             continue;
         };
         if sdict.get_int(b"PatternType") != Some(1) {
@@ -270,7 +384,7 @@ pub(crate) fn patterns_from_res_inner(
         };
         visited.remove(&num);
 
-        let pat = Pattern(Arc::new(PatternInner {
+        let pat = Pattern(PatternKind::Tiling(Arc::new(PatternInner {
             obj_num: num,
             paint_type,
             tiling_type,
@@ -287,7 +401,7 @@ pub(crate) fn patterns_from_res_inner(
             fonts,
             avg_cache: OnceLock::new(),
             tile_cache: Mutex::new(None),
-        }));
+        })));
         memo.insert(num, Some(pat.clone()));
         out.push((name.as_ref().to_vec(), pat));
     }

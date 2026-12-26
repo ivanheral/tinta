@@ -846,7 +846,7 @@ impl Interp {
                         return;
                     };
                     let pat = pat.clone();
-                    if pat.inner().paint_type == 2 {
+                    if pat.as_shading().is_none() && pat.inner().paint_type == 2 {
                         let base_cs = if stroke {
                             self.gs.stroke_pat_base_cs
                         } else {
@@ -1048,6 +1048,8 @@ impl Interp {
                     return;
                 }
             }
+        } else if g.clear_smask {
+            None
         } else {
             self.gs.smask.clone()
         };
@@ -1159,11 +1161,17 @@ impl Interp {
                 }
                 return;
             }
-            self.unsupported(b"Do");
+            self.err = Some(Error(format!(
+                "unsupported content feature: Do /{}",
+                String::from_utf8_lossy(name)
+            )));
             return;
         };
         if self.xobj_depth >= XOBJ_DEPTH_CAP {
-            self.unsupported(b"Do");
+            self.err = Some(Error(format!(
+                "unsupported content feature: Do /{}",
+                String::from_utf8_lossy(name)
+            )));
             return;
         }
         // CTM x Matrix (`then` puts its argument on the left, as in `op_sh`).
@@ -1378,7 +1386,94 @@ impl Interp {
     /// orientation-correct (device space is y-down and the stream's first row
     /// is the image top — verified against MuPDF). Axis-aligned CTMs only;
     /// rotated CTMs, image alpha/blend and odd geometries fall back to MuPDF.
-    fn paint_image(&mut self, img: &ImageX, out: &mut Rgb, ga: Option<&mut [u8]>) -> Result<()> {
+    fn paint_image(
+        &mut self,
+        img: &ImageX,
+        out: &mut Rgb,
+        mut ga: Option<&mut [u8]>,
+    ) -> Result<()> {
+        // Pre-decoded path (/Indexed, multi-stage filters, /SMask, <= 4 MP):
+        // handles arbitrary affine CTM, fill alpha, blend mode, and soft masks.
+        if let Some(rgb) = img.decoded_rgb.as_ref() {
+            let Some(inv) = invert_ctm(self.gs.ctm) else {
+                return Ok(());
+            };
+            let [a, b, c, d, e, f] = self.gs.ctm.0;
+            let xs = [e, a + e, c + e, a + c + e];
+            let ys = [f, b + f, d + f, b + d + f];
+            let xmin = xs.iter().copied().fold(f64::MAX, f64::min);
+            let xmax = xs.iter().copied().fold(f64::MIN, f64::max);
+            let ymin = ys.iter().copied().fold(f64::MAX, f64::min);
+            let ymax = ys.iter().copied().fold(f64::MIN, f64::max);
+            if !(xmin.is_finite() && xmax.is_finite() && ymin.is_finite() && ymax.is_finite()) {
+                return Ok(());
+            }
+            let dx0 = (xmin.floor().max(0.0)) as usize;
+            let dy0 = (ymin.floor().max(0.0)) as usize;
+            let dx1 = (xmax.ceil().min(out.width as f64)) as usize;
+            let dy1 = (ymax.ceil().min(out.height as f64)) as usize;
+            if dx1 <= dx0 || dy1 <= dy0 {
+                return Ok(());
+            }
+            let (w_img, h_img) = (img.w as usize, img.h as usize);
+            let (sm_w, sm_h) = (img.smask_size.0 as usize, img.smask_size.1 as usize);
+            let sm_buf = img.smask_alpha.as_deref();
+            let w_page = out.width as usize;
+            let clip = self.clip_mask.as_deref();
+            let gs_smask = self.gs.smask.as_deref();
+            let alpha = self.gs.fill_alpha;
+            let blend = self.gs.blend;
+            let separable = crate::gstate::blend_separable(blend);
+            let [ia, ib, ic, id, ie, iff] = inv.0;
+            for y in dy0..dy1 {
+                let cy = y as f64 + 0.5;
+                for x in dx0..dx1 {
+                    let cx = x as f64 + 0.5;
+                    let u = ia * cx + ic * cy + ie;
+                    let v = ib * cx + id * cy + iff;
+                    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+                        continue;
+                    }
+                    let ix = (u * w_img as f64).floor().clamp(0.0, (w_img - 1) as f64) as usize;
+                    let iy = ((1.0 - v) * h_img as f64)
+                        .floor()
+                        .clamp(0.0, (h_img - 1) as f64) as usize;
+                    let pidx = y * w_page + x;
+                    let mut cov = 255.0;
+                    if let (Some(sb), true) = (sm_buf, sm_w > 0 && sm_h > 0) {
+                        let sx = (u * sm_w as f64).floor().clamp(0.0, (sm_w - 1) as f64) as usize;
+                        let sy = ((1.0 - v) * sm_h as f64)
+                            .floor()
+                            .clamp(0.0, (sm_h - 1) as f64)
+                            as usize;
+                        cov *= sb[sy * sm_w + sx] as f64 / 255.0;
+                    }
+                    if let Some(m) = clip {
+                        cov *= m[pidx] as f64 / 255.0;
+                    }
+                    if let Some(sm) = gs_smask {
+                        cov *= sm[pidx] as f64 / 255.0;
+                    }
+                    cov *= alpha;
+                    let ci = cov.round().clamp(0.0, 255.0) as u32;
+                    if ci == 0 {
+                        continue;
+                    }
+                    let si = (iy * w_img + ix) * 3;
+                    composite_px(
+                        &mut out.data,
+                        pidx * 3,
+                        ga.as_deref_mut(),
+                        pidx,
+                        [rgb[si], rgb[si + 1], rgb[si + 2]],
+                        ci,
+                        blend,
+                        separable,
+                    );
+                }
+            }
+            return Ok(());
+        }
         // Images inside an isolated group are not implemented: refuse
         // honestly (fallback) rather than paint ungrouped pixels.
         if ga.is_some() {
@@ -1767,10 +1862,16 @@ impl Interp {
             self.err = Some(Error("sh: isolated-group axial shading".into()));
             return;
         }
-        let Some(ShadeFunc::Exponential(f2)) = sh.func.as_ref() else {
-            self.err = Some(Error("sh: axial shading needs a type-2 function".into()));
+        let Some(func) = sh.func.as_ref() else {
+            self.err = Some(Error("sh: axial shading missing function".into()));
             return;
         };
+        if func.eval_1d(0.0, sh.comps).is_none() {
+            self.err = Some(Error(
+                "sh: axial shading needs a 1D function (type 0/2/3)".into(),
+            ));
+            return;
+        }
         if sh.coords.len() != 4 {
             self.err = Some(Error("sh: axial shading /Coords malformed".into()));
             return;
@@ -1858,13 +1959,16 @@ impl Interp {
                         } else {
                             t0 + (t1 - t0) * x_prime
                         };
+                        let Some(vals) = func.eval_1d(t, comps) else {
+                            continue;
+                        };
                         let rgb = Color {
                             cs: match comps {
                                 1 => 0,
                                 3 => 1,
                                 _ => 2,
                             },
-                            v: f2.eval(t, comps),
+                            v: vals,
                         }
                         .rgb();
                         let ci = shade_cov(
@@ -2209,10 +2313,16 @@ impl Interp {
             self.err = Some(Error("sh: isolated-group radial shading".into()));
             return;
         }
-        let Some(ShadeFunc::Exponential(f2)) = sh.func.as_ref() else {
-            self.err = Some(Error("sh: radial shading needs a type-2 function".into()));
+        let Some(func) = sh.func.as_ref() else {
+            self.err = Some(Error("sh: radial shading missing function".into()));
             return;
         };
+        if func.eval_1d(0.0, sh.comps).is_none() {
+            self.err = Some(Error(
+                "sh: radial shading needs a 1D function (type 0/2/3)".into(),
+            ));
+            return;
+        }
         if sh.coords.len() != 6 {
             self.err = Some(Error("sh: radial shading /Coords malformed".into()));
             return;
@@ -2333,13 +2443,16 @@ impl Interp {
                         };
                         // Colour flat beyond the ends: clamp AFTER admission.
                         let t = t0 + (t1 - t0) * s.clamp(0.0, 1.0);
+                        let Some(vals) = func.eval_1d(t, comps) else {
+                            continue;
+                        };
                         let rgb = Color {
                             cs: match comps {
                                 1 => 0,
                                 3 => 1,
                                 _ => 2,
                             },
-                            v: f2.eval(t, comps),
+                            v: vals,
                         }
                         .rgb();
                         let ci = shade_cov(
@@ -2418,6 +2531,10 @@ impl Interp {
             self.unsupported(b"Tr");
             return;
         }
+        if self.gs.fill_pattern.is_some() || self.gs.fill_cs == 3 {
+            self.unsupported(b"Tj");
+            return;
+        }
         let items: Vec<Val> = match args.first() {
             Some(Val::Str(s)) if !array => vec![Val::Str(s.clone())],
             Some(Val::Array(a)) if array => a.clone(),
@@ -2486,7 +2603,7 @@ impl Interp {
     /// Rasterise one glyph at the current text matrix and composite it under
     /// the current graphics state (fill colour, `ca`, /BM, /SMask, clip).
     fn show_glyph(
-        &self,
+        &mut self,
         font: &crate::font::Font,
         gid: owned_ttf_parser::GlyphId,
         out: &mut Rgb,
@@ -2516,12 +2633,36 @@ impl Interp {
         if col.segs.is_empty() || !col.minx.is_finite() || !col.maxx.is_finite() {
             return; // no outline (e.g. a space) or degenerate transform
         }
-        // Device bbox -> pixel grid (glyphs are small; refuse absurd sizes).
+        // Device bbox -> pixel grid. Rasterise oversized glyphs up to a safe
+        // pixel cap (clipping the result to the page) instead of silently
+        // dropping them; fall back honestly if a glyph exceeds the cap.
+        const MAX_GLYPH_PX: usize = 16_000_000;
         let ox = col.minx.floor();
         let oy = col.miny.floor();
-        let gw = (col.maxx.ceil() - ox).max(0.0) as usize;
-        let gh = (col.maxy.ceil() - oy).max(0.0) as usize;
-        if gw == 0 || gh == 0 || gw > self.width as usize || gh > self.height as usize {
+        let gw_f = (col.maxx.ceil() - ox).max(0.0);
+        let gh_f = (col.maxy.ceil() - oy).max(0.0);
+        if !gw_f.is_finite() || !gh_f.is_finite() || gw_f > 16_384.0 || gh_f > 16_384.0 {
+            self.unsupported(b"Tj");
+            return;
+        }
+        let gw = gw_f as usize;
+        let gh = gh_f as usize;
+        if gw == 0 || gh == 0 {
+            return;
+        }
+        if gw.saturating_mul(gh) > MAX_GLYPH_PX {
+            self.unsupported(b"Tj");
+            return;
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let ox_i = ox as isize;
+        let oy_i = oy as isize;
+        if ox_i + gw as isize <= 0
+            || oy_i + gh as isize <= 0
+            || ox_i >= w as isize
+            || oy_i >= h as isize
+        {
             return;
         }
         let mut r = Rasterizer::new(gw, gh);
@@ -2544,10 +2685,6 @@ impl Interp {
             }
         }
         // Coverage pixels -> page positions (clip to the page).
-        let w = self.width as usize;
-        let h = self.height as usize;
-        let ox_i = ox as isize;
-        let oy_i = oy as isize;
         let mut hits: Vec<(usize, usize, f32)> = Vec::new();
         r.for_each_pixel(|idx, alpha| {
             if alpha <= 0.0 {
@@ -2643,15 +2780,21 @@ impl Interp {
     /// Adaptive cubic flattening (0.25 px device-space chord tolerance),
     /// iterative subdivision on an explicit stack.
     fn flatten_cubic(&mut self, p0: Point, c1: Point, c2: Point, p1: Point) {
-        let tol = 0.25 / self.gs.ctm.scale().max(f64::MIN_POSITIVE);
-        let mut stack = vec![(p0, c1, c2, p1)];
-        while let Some((a, b, c, d)) = stack.pop() {
-            if flat_enough(a, b, c, d, tol) {
+        let scale = self.gs.ctm.scale().max(f64::MIN_POSITIVE);
+        let max_c = [p0.x, p0.y, c1.x, c1.y, c2.x, c2.y, p1.x, p1.y]
+            .into_iter()
+            .fold(1.0_f64, |acc, v| acc.max(v.abs()));
+        // Floor tolerance above f64 rounding noise so extreme zoom (e.g. 1e20)
+        // never drives unbounded subdivision.
+        let tol = (0.25 / scale).max(max_c * f64::EPSILON * 16.0);
+        let mut stack = vec![(p0, c1, c2, p1, 0u8)];
+        while let Some((a, b, c, d, depth)) = stack.pop() {
+            if depth >= 12 || flat_enough(a, b, c, d, tol) {
                 self.path.push(d);
             } else {
                 let (l1, l2, m1, m2, mid) = subdivide(a, b, c, d);
-                stack.push((mid, m1, m2, d));
-                stack.push((a, l1, l2, mid));
+                stack.push((mid, m1, m2, d, depth + 1));
+                stack.push((a, l1, l2, mid, depth + 1));
             }
         }
     }
@@ -2717,13 +2860,33 @@ impl Interp {
         let old_bbox = self.clip_bbox;
         let first_clip = self.clip_mask.is_none();
         // Copy-on-write: if a `q` snapshot shares the mask, copy before
-        // mutating so the saved state is untouched.
+        // mutating so the saved state is untouched. Cap distinct retained
+        // clip masks (hostile `clip_hondo`: 200k nested `q W n` without `Q`)
+        // so we never balloon to gigabytes.
         if !first_clip
             && self
                 .clip_mask
                 .as_ref()
                 .is_some_and(|a| Arc::strong_count(a) > 1)
         {
+            const MAX_CLIP_STACK_BYTES: usize = 128 * 1024 * 1024;
+            if self.clip_stack.len() >= 64 {
+                let mut seen = std::collections::HashSet::new();
+                let mut retained = 0usize;
+                for (m, _) in &self.clip_stack {
+                    if let Some(a) = m.as_ref() {
+                        if seen.insert(a.as_ptr() as usize) {
+                            retained = retained.saturating_add(a.len());
+                        }
+                    }
+                }
+                if retained >= MAX_CLIP_STACK_BYTES {
+                    if self.err.is_none() {
+                        self.err = Some(Error("clip mask memory budget exceeded".into()));
+                    }
+                    return;
+                }
+            }
             let old = self.clip_mask.take().unwrap();
             self.clip_mask = Some(Arc::from(old.to_vec()));
         }
@@ -3040,6 +3203,208 @@ impl Interp {
         out
     }
 
+    /// Paint a `PatternType 2` shading pattern (axial Type 2 / radial Type 3)
+    /// masked by `shape_cov` over `bounds`.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_shading_pattern(
+        &mut self,
+        sh: &Shading,
+        pat_mat: [f64; 6],
+        background: Option<[u8; 3]>,
+        shape_cov: &[u8],
+        bounds: (usize, usize, usize, usize),
+        out: &mut Rgb,
+        ga: Option<&mut [u8]>,
+        alpha: f64,
+        blend: u8,
+    ) {
+        if ga.is_some() || !matches!(sh.stype, 2 | 3) {
+            self.unsupported(b"scn");
+            return;
+        }
+        let Some(func) = sh.func.as_ref() else {
+            self.unsupported(b"scn");
+            return;
+        };
+        if func.eval_1d(0.0, sh.comps).is_none() {
+            self.unsupported(b"scn");
+            return;
+        }
+        let m = self.base_ctm.then(Ctm(pat_mat)).then(Ctm(sh.matrix));
+        let Some(inv) = invert_ctm(m) else {
+            return;
+        };
+        let (bx0, by0, bx1, by1) = bounds;
+        let bw = bx1 - bx0;
+        let (mut rx0, mut ry0, mut rx1, mut ry1) = (bx0 as f64, by0 as f64, bx1 as f64, by1 as f64);
+        if background.is_none() {
+            if let Some(bbox) = sh.bbox {
+                let b = mapped_bbox(m, bbox, self.width, self.height);
+                rx0 = rx0.max(b.0);
+                ry0 = ry0.max(b.1);
+                rx1 = rx1.min(b.2);
+                ry1 = ry1.min(b.3);
+            }
+        }
+        let bbox_dev = sh
+            .bbox
+            .map(|bbox| mapped_bbox(m, bbox, self.width, self.height));
+        let px0 = (rx0.floor() as usize).max(bx0);
+        let py0 = (ry0.floor() as usize).max(by0);
+        let px1 = (rx1.ceil() as usize).min(bx1);
+        let py1 = (ry1.ceil() as usize).min(by1);
+        if px1 <= px0 || py1 <= py0 {
+            return;
+        }
+        let [ia, ib, ic, id, ie, iff] = inv.0;
+        let (t0, t1) = if sh.domain.len() >= 2 {
+            (sh.domain[0], sh.domain[1])
+        } else {
+            (0.0, 1.0)
+        };
+        let comps = sh.comps;
+        let cs = match comps {
+            1 => 0,
+            3 => 1,
+            _ => 2,
+        };
+        let extend = sh.extend;
+        let w = self.width as usize;
+        let sw = 3 * w;
+        let clip_mask = self.clip_mask.as_deref();
+        let smask = self.gs.smask.as_deref();
+        let separable = crate::gstate::blend_separable(blend);
+
+        let eval_param = |sx: f64, sy: f64| -> Option<f64> {
+            if sh.stype == 2 {
+                if sh.coords.len() != 4 {
+                    return None;
+                }
+                let [ax0, ay0, ax1, ay1] = [sh.coords[0], sh.coords[1], sh.coords[2], sh.coords[3]];
+                let dx = ax1 - ax0;
+                let dy = ay1 - ay0;
+                let denom = dx * dx + dy * dy;
+                let xp = if denom > 0.0 {
+                    ((sx - ax0) * dx + (sy - ay0) * dy) / denom
+                } else {
+                    0.0
+                };
+                if (xp < 0.0 && !extend[0]) || (xp > 1.0 && !extend[1]) {
+                    return None;
+                }
+                Some(t0 + (t1 - t0) * xp.clamp(0.0, 1.0))
+            } else {
+                if sh.coords.len() != 6 {
+                    return None;
+                }
+                let [cx0, cy0, r0, cx1, cy1, r1] = [
+                    sh.coords[0],
+                    sh.coords[1],
+                    sh.coords[2],
+                    sh.coords[3],
+                    sh.coords[4],
+                    sh.coords[5],
+                ];
+                if r0 <= 0.0 && r1 <= 0.0 {
+                    return None;
+                }
+                let dx = cx1 - cx0;
+                let dy = cy1 - cy0;
+                let dr = r1 - r0;
+                let a = dx * dx + dy * dy - dr * dr;
+                let a_scale = (dx * dx + dy * dy + dr * dr).max(1.0);
+                let qx = sx - cx0;
+                let qy = sy - cy0;
+                let admissible = |s: f64| {
+                    (s >= 0.0 || extend[0]) && (s <= 1.0 || extend[1]) && (r0 + s * dr >= 0.0)
+                };
+                let b = -2.0 * (qx * dx + qy * dy + r0 * dr);
+                let c = qx * qx + qy * qy - r0 * r0;
+                let s = if a.abs() <= 1e-12 * a_scale {
+                    if b.abs() <= 1e-12 {
+                        None
+                    } else {
+                        let s = -c / b;
+                        admissible(s).then_some(s)
+                    }
+                } else {
+                    let disc = b * b - 4.0 * a * c;
+                    if disc < 0.0 {
+                        None
+                    } else {
+                        let root = disc.sqrt();
+                        let s1 = (-b + root) / (2.0 * a);
+                        let s2 = (-b - root) / (2.0 * a);
+                        let (hi, lo) = if s1 >= s2 { (s1, s2) } else { (s2, s1) };
+                        if admissible(hi) {
+                            Some(hi)
+                        } else if admissible(lo) {
+                            Some(lo)
+                        } else {
+                            None
+                        }
+                    }
+                }?;
+                Some(t0 + (t1 - t0) * s.clamp(0.0, 1.0))
+            }
+        };
+
+        for y in py0..py1 {
+            let cy = y as f64 + 0.5;
+            let b_cov = (y - by0) * bw;
+            let b_page = y * w;
+            let row_off = y * sw;
+            for x in px0..px1 {
+                let raw = shape_cov[b_cov + (x - bx0)];
+                if raw == 0 {
+                    continue;
+                }
+                let ci = shade_cov(
+                    match clip_mask {
+                        Some(mm) => (raw as u32 * mm[b_page + x] as u32) / 255,
+                        None => raw as u32,
+                    },
+                    smask,
+                    b_page + x,
+                    alpha,
+                );
+                if ci == 0 {
+                    continue;
+                }
+                let cx = x as f64 + 0.5;
+                let cy_f = cy;
+                let in_bbox =
+                    bbox_dev.is_none_or(|b| cx >= b.0 && cx <= b.2 && cy_f >= b.1 && cy_f <= b.3);
+                let rgb = if in_bbox {
+                    let sx = ia * cx + ic * cy + ie;
+                    let sy = ib * cx + id * cy + iff;
+                    match eval_param(sx, sy).and_then(|t| func.eval_1d(t, comps)) {
+                        Some(vals) => Color { cs, v: vals }.rgb(),
+                        None => match background {
+                            Some(bg) => bg,
+                            None => continue,
+                        },
+                    }
+                } else {
+                    match background {
+                        Some(bg) => bg,
+                        None => continue,
+                    }
+                };
+                composite_px(
+                    &mut out.data,
+                    row_off + x * 3,
+                    None,
+                    b_page + x,
+                    rgb,
+                    ci,
+                    blend,
+                    separable,
+                );
+            }
+        }
+    }
+
     /// Paint a `PatternType 1` tiling pattern masked by `self.scratch.cov` over
     /// `bounds`. Supports sub-pixel area-averaged cutoff (`min_step < 0.75`),
     /// cached tile resampling (`1 px <= step <= 512 px`), and direct viewport-clipped
@@ -3062,6 +3427,20 @@ impl Interp {
             return;
         }
         let shape_cov = self.scratch.cov[..bw * bh].to_vec();
+        if let Some(sp) = pat.as_shading() {
+            self.paint_shading_pattern(
+                &sp.shading,
+                sp.matrix,
+                sp.background,
+                &shape_cov,
+                bounds,
+                out,
+                ga,
+                alpha,
+                blend,
+            );
+            return;
+        }
         let inner = pat.inner();
         let pat_ctm = self.base_ctm.then(Ctm(inner.matrix));
         let step_x_px = (pat_ctm.0[0] * inner.xstep).hypot(pat_ctm.0[1] * inner.xstep);
@@ -5133,6 +5512,7 @@ mod tests {
             extend,
             mesh: None,
             func: Some(crate::shade::ShadeFunc::Exponential(crate::shade::Func2 {
+                domain: [0.0, 1.0],
                 c0: vec![1.0, 0.0, 0.0],
                 c1: c1.to_vec(),
                 n: 1.0,
@@ -5190,6 +5570,7 @@ mod tests {
             stroke_alpha_set: false,
             bm: crate::gstate::BM_NORMAL,
             smask: None,
+            clear_smask: false,
         };
         let img = Interp::new(20, 20)
             .with_gstates(vec![g])
@@ -5211,6 +5592,7 @@ mod tests {
             stroke_alpha_set: false,
             bm: crate::gstate::BM_MULTIPLY,
             smask: None,
+            clear_smask: false,
         };
         let img = Interp::new(64, 64)
             .with_gstates(vec![g])
@@ -5232,6 +5614,7 @@ mod tests {
             stroke_alpha_set: false,
             bm: crate::gstate::BM_LUMINOSITY,
             smask: None,
+            clear_smask: false,
         };
         let img = Interp::new(64, 64)
             .with_gstates(vec![g])
@@ -5270,6 +5653,7 @@ mod tests {
                 s: 0,
                 form: Some(form),
             }),
+            clear_smask: false,
         };
         let img = Interp::new(20, 20)
             .with_gstates(vec![g])
@@ -5296,6 +5680,7 @@ mod tests {
             stroke_alpha_set: false,
             bm: crate::gstate::BM_NORMAL,
             smask: None,
+            clear_smask: false,
         };
         let img = Interp::with_shadings(20, 20, &[sh])
             .with_gstates(vec![g])
@@ -5325,6 +5710,7 @@ mod tests {
             stroke_alpha_set: false,
             bm: crate::gstate::BM_SCREEN,
             smask: None,
+            clear_smask: false,
         };
         let img = Interp::with_shadings(20, 20, &[sh])
             .with_gstates(vec![g])
@@ -5364,6 +5750,7 @@ mod tests {
             stroke_alpha_set: false,
             bm: crate::gstate::BM_NORMAL,
             smask: None,
+            clear_smask: false,
         };
         let img = Interp::with_shadings(20, 20, &[sh])
             .with_gstates(vec![g])
@@ -5405,6 +5792,7 @@ mod tests {
                 s: 0,
                 form: Some(form),
             }),
+            clear_smask: false,
         };
         let sh = crate::shade::Shading {
             name: b"Sh".to_vec(),
@@ -5510,6 +5898,7 @@ mod tests {
             extend,
             mesh: None,
             func: Some(crate::shade::ShadeFunc::Exponential(crate::shade::Func2 {
+                domain: [0.0, 1.0],
                 c0: vec![1.0, 0.0, 0.0],
                 c1: c1.to_vec(),
                 n: 1.0,
@@ -5759,6 +6148,7 @@ mod tests {
             stroke_alpha_set: false,
             bm: crate::gstate::BM_NORMAL,
             smask: None,
+            clear_smask: false,
         };
         let mut form = test_xobject(b"F", b"/A gs /Sh sh", [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
         form.shadings.push(form_sh);
@@ -5801,6 +6191,7 @@ mod tests {
                 s: 0,
                 form: Some(form),
             }),
+            clear_smask: false,
         };
         let img = Interp::new(20, 20)
             .with_gstates(vec![g])
@@ -5832,6 +6223,7 @@ mod tests {
             stroke_alpha_set: false,
             bm: crate::gstate::BM_NORMAL,
             smask: None,
+            clear_smask: false,
         });
         let img = Interp::new(20, 20)
             .with_xobjects(vec![form])
@@ -6048,6 +6440,7 @@ mod tests {
             stroke_alpha_set: false,
             bm: crate::gstate::BM_OVERLAY,
             smask: None,
+            clear_smask: false,
         };
         let img = Interp::new(16, 16)
             .with_gstates(vec![g])
