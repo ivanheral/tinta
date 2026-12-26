@@ -34,6 +34,12 @@ rfd = "0.18"
 [patch.crates-io]
 mupdf = { git = "https://github.com/messense/mupdf-rs", rev = "b6220a0ec675f92068ca073fea4dab649151b39a" }
 
+# fontique (via egui_system_font_provider) turns on yeslogic-fontconfig-sys/dlopen;
+# keep font-kit on the matching dlopen dispatch path so Unix builds don't fail
+# with missing Fc* symbols.
+[target.'cfg(not(any(target_family = "windows", target_os = "macos", target_os = "ios", target_arch = "wasm32", target_os = "android", target_env = "ohos")))'.dependencies]
+font-kit = { version = "0.14.1", features = ["source-fontconfig-dlopen"] }
+
 [profile.release]
 lto = true
 codegen-units = 1

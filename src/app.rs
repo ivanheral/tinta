@@ -469,7 +469,8 @@ impl TintaApp {
                 } else {
                     (612.0, 792.0)
                 };
-                let key = doc.source().display().to_string();
+                let source = doc.source().to_path_buf();
+                let key = source.display().to_string();
                 let mem = self.state.per_file.get(&key).cloned();
                 self.doc = Some(doc);
                 self.page_sizes = sizes;
@@ -494,7 +495,6 @@ impl TintaApp {
                 self.cache.clear();
                 self.inflight.clear();
                 self.doc_gen += 1;
-                let source = doc.source().to_path_buf();
                 if let Some(w) = &self.worker {
                     let _ = w.tx.send(WorkerCmd::Open(self.doc_gen, source));
                 }

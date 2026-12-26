@@ -3519,6 +3519,7 @@ dependencies = [
  "directories",
  "eframe",
  "egui",
+ "font-kit",
  "mimalloc",
  "mupdf",
  "rfd",
