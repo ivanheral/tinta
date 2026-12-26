@@ -1229,7 +1229,7 @@ impl eframe::App for TintaApp {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| doc.source().display().to_string());
             let title = format!(
-                "tinta — {name} ({}/{})",
+                "Tinta — {name} ({}/{})",
                 self.page_index + 1,
                 self.page_count
             );
@@ -1257,7 +1257,7 @@ impl eframe::App for TintaApp {
             ui.horizontal(|ui| {
                 ui.colored_label(
                     self.theme.accent(),
-                    egui::RichText::new("tinta").strong().size(17.0),
+                    egui::RichText::new("Tinta").strong().size(17.0),
                 );
                 ui.add_space(8.0);
                 if let Some(d) = &self.doc {
@@ -1459,7 +1459,7 @@ impl eframe::App for TintaApp {
                         ui.vertical_centered(|ui| {
                             ui.colored_label(
                                 self.theme.accent(),
-                                egui::RichText::new("tinta").strong().size(34.0),
+                                egui::RichText::new("Tinta").strong().size(34.0),
                             );
                             ui.add_space(2.0);
                             ui.label(ui::status_text("open the file, read, close"));

@@ -57,7 +57,7 @@ jobs:
         if: matrix.os == 'macos-latest'
         run: |
           VER="${GITHUB_REF_NAME#v}"
-          VER="${VER:-0.4.0}"
+          VER="${VER:-0.5.0}"
           mkdir -p dist/Tinta.app/Contents/MacOS
           lipo -create \
             target/aarch64-apple-darwin/release/tinta \
